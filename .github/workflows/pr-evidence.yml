@@ -10,6 +10,8 @@
 # 检查名是「<调用方 job id> / check」，各仓统一用 job id「evidence」，组织级规则里要求的就是「evidence / check」。
 #
 # 不读任何密钥；PR 描述只经环境变量进脚本，测试名只许 [A-Za-z0-9_./[]:-]，交给 spec-command 时关了通配符展开。
+# 这项检查防的是「清单点名的测试没写、没跑或没过」，不是安全边界：PR 自己的代码和 gate 一样在 runner 上跑，
+# 存心伪造的代码能写出假的 JUnit。为了不让 PR 代码改掉核对脚本，核对前重新取一份干净的脚本（见「重新取检查脚本」）。
 name: PR 证据检查
 
 on:
@@ -125,10 +127,21 @@ jobs:
           bash -f -c "$SPEC_COMMAND"
           echo "spec-command 退出码 $?"
 
+      - name: 重新取检查脚本
+        if: steps.parse.outputs.has_spec == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: md5labs/.github
+          ref: ${{ inputs.tool-ref }}
+          path: .pr-evidence-verify
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          clean: true
+
       - name: 逐条核 spec 测试真跑且通过
         if: steps.parse.outputs.has_spec == 'true'
         run: >-
-          python3 .pr-evidence-tool/.github/scripts/pr_evidence.py verify
+          python3 -I .pr-evidence-verify/.github/scripts/pr_evidence.py verify
           --ids "$RUNNER_TEMP/spec-ids.txt" --junit-dir "$RUNNER_TEMP/junit"
 
       - name: 停 PostgreSQL
