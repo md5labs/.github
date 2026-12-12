@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,6 +184,26 @@ class CliTest(unittest.TestCase):
             self.assertEqual(self.run_cli("verify", "--ids", str(ids), "--junit-dir", str(Path(d, "junit"))).returncode, 0)
             ids.write_text("tests/web/test_flags.py::test_ac2_broken\n")
             self.assertEqual(self.run_cli("verify", "--ids", str(ids), "--junit-dir", str(Path(d, "junit"))).returncode, 1)
+
+    def test_ac2_verify_collected_junit(self):
+        for has_report in (True, False):
+            with self.subTest(has_report=has_report), tempfile.TemporaryDirectory() as d:
+                ids = Path(d, "ids.txt")
+                ids.write_text("tests/web/test_flags.py::test_ac1_flag_hides_item\n")
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode="w") as archive:
+                    if has_report:
+                        report = JUNIT.encode()
+                        entry = tarfile.TarInfo("./nested/pytest.xml")
+                        entry.size = len(report)
+                        archive.addfile(entry, io.BytesIO(report))
+                env = dict(os.environ)
+                env.pop("GITHUB_STEP_SUMMARY", None)
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "verify", "--ids", str(ids), "--junit-tar"],
+                    input=data.getvalue(), env=env, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0 if has_report else 1, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

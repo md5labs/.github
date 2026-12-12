@@ -5,7 +5,7 @@
   parse   从环境变量 PR_BODY 读 PR 描述，核「## 目标」和「## 验收清单」的格式：
           每条有编号、证据类型（spec / vm-run / prod-check / manual）、证据或未验原因；
           spec 条目的测试名写进 --ids-out（一行一个），给下一步去跑。
-  verify  读 --junit-dir 下全部 JUnit XML，核 --ids 里每个测试名都真跑了、全部通过
+  verify  从 --junit-dir 或 --junit-tar 读 JUnit XML，核 --ids 里每个测试名都有通过的报告
           （失败、报错、跳过都不算；一条都没跑到也不算）。
 
 只用标准库：调用方各仓的运行环境不同，不给它们加依赖。格式说明见同仓 .github/pull_request_template.md。
@@ -14,13 +14,16 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 KINDS = ("spec", "vm-run", "prod-check", "manual")
 MIN_ITEMS, MAX_ITEMS, SUGGESTED_MIN = 1, 7, 3
@@ -174,20 +177,43 @@ class Case:
     outcome: str  # passed / failed / error / skipped
 
 
+def _read_cases(source: Path | BinaryIO) -> list[Case]:
+    try:
+        root = ET.parse(source).getroot()
+    except ET.ParseError as e:
+        raise SystemExit(f"读不了 JUnit XML：{e}") from e
+    cases = []
+    for tc in root.iter("testcase"):
+        outcome = "passed"
+        for tag in ("failure", "error", "skipped"):
+            if tc.find(tag) is not None:
+                outcome = {"failure": "failed"}.get(tag, tag)
+                break
+        cases.append(Case(tc.get("classname", ""), tc.get("name", ""), tc.get("file", ""), outcome))
+    return cases
+
+
 def load_cases(junit_dir: Path) -> list[Case]:
+    return [case for path in sorted(junit_dir.rglob("*.xml")) for case in _read_cases(path)]
+
+
+def load_archive_cases(stream: BinaryIO) -> list[Case]:
+    limit = 32 * 1024 * 1024
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise SystemExit("JUnit 报告归档超过 32 MiB。")
     cases: list[Case] = []
-    for path in sorted(junit_dir.rglob("*.xml")):
-        try:
-            root = ET.parse(path).getroot()
-        except ET.ParseError as e:
-            raise SystemExit(f"读不了 JUnit 文件 {path}：{e}") from e
-        for tc in root.iter("testcase"):
-            outcome = "passed"
-            for tag in ("failure", "error", "skipped"):
-                if tc.find(tag) is not None:
-                    outcome = {"failure": "failed"}.get(tag, tag)
-                    break
-            cases.append(Case(tc.get("classname", ""), tc.get("name", ""), tc.get("file", ""), outcome))
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            for entry in archive:
+                if not entry.name.endswith(".xml"):
+                    continue
+                if entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or entry.issparse():
+                    raise SystemExit("JUnit XML 必须是归档内的普通文件。")
+                with archive.extractfile(entry) as report:
+                    cases.extend(_read_cases(report))
+    except (tarfile.TarError, OSError) as e:
+        raise SystemExit("读不了 JUnit 报告归档。") from e
     return cases
 
 
@@ -243,10 +269,10 @@ def _summary(lines: list[str]) -> None:
 
 
 def _report(errors: list[str], warnings: list[str]) -> None:
-    for w in warnings:
-        print(f"::warning::{w}")
-    for e in errors:
-        print(f"::error::{e}")
+    for level, messages in (("warning", warnings), ("error", errors)):
+        for message in messages:
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::{level}::{escaped}")
 
 
 def cmd_parse(args: argparse.Namespace) -> int:
@@ -272,8 +298,7 @@ def cmd_parse(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     ids = [ln.strip() for ln in Path(args.ids).read_text(encoding="utf-8").splitlines() if ln.strip()]
-    junit_dir = Path(args.junit_dir)
-    cases = load_cases(junit_dir) if junit_dir.is_dir() else []
+    cases = load_archive_cases(sys.stdin.buffer) if args.junit_tar else load_cases(Path(args.junit_dir))
     res = verify(ids, cases)
     lines = ["## spec 测试核对", "", "| 测试名 | 通过 / 跑了 |", "|---|---|"]
     lines += [f"| {sid} | {p} / {n} |" for sid, p, n in res.rows]
@@ -294,7 +319,9 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_parse)
     v = sub.add_parser("verify")
     v.add_argument("--ids", required=True)
-    v.add_argument("--junit-dir", required=True)
+    junit = v.add_mutually_exclusive_group(required=True)
+    junit.add_argument("--junit-dir")
+    junit.add_argument("--junit-tar", action="store_true", help="从标准输入读容器导出的 tar")
     v.set_defaults(func=cmd_verify)
     args = ap.parse_args(argv)
     return args.func(args)
