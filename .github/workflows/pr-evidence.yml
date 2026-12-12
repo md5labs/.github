@@ -1,0 +1,135 @@
+# PR 证据检查（md5labs 各仓共用的可复用工作流）。
+# 核 PR 描述里的「## 目标」「## 验收清单」格式：每条有证据类型和证据；[spec] 条目写的测试名在这次 run 里单独真跑一遍，
+# 全部通过才算过（失败、报错、跳过、没跑到都不算）。规则和例子见同仓 .github/pull_request_template.md，逻辑在
+# .github/scripts/pr_evidence.py（只用标准库，测试在 tests/test_pr_evidence.py）。
+#
+# 各仓的调用文件只要几行（例子见 agent-platform 的 .github/workflows/pr-evidence.yml）：
+#   on: pull_request（types 带 edited，改 PR 描述会重跑）
+#   jobs.evidence.uses: md5labs/.github/.github/workflows/pr-evidence.yml@main
+# 检查名是「<调用方 job id> / check」，各仓统一用 job id「evidence」，组织级规则里要求的就是「evidence / check」。
+#
+# 不读任何密钥；PR 描述只经环境变量进脚本，测试名只许 [A-Za-z0-9_./[]:-]，交给 spec-command 时关了通配符展开。
+name: PR 证据检查
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
+        type: string
+        default: '"ubuntu-latest"'
+      spec-command:
+        description: >-
+          跑 spec 测试的命令（bash，在仓根执行）。可用的环境变量：SPEC_IDS（空格隔开的测试名）、JUNIT_DIR（JUnit XML 写到这个目录）、
+          ACCEPTANCE_PG_URL（设了 postgres-image 才有）。没有 [spec] 条目时不跑。
+        type: string
+        default: ""
+      setup-uv:
+        description: 装 uv（Python 仓）
+        type: boolean
+        default: false
+      node-version-file:
+        description: 装 node，版本文件路径（空 = 不装）
+        type: string
+        default: ""
+      go-version-file:
+        description: 装 go，版本文件路径（空 = 不装）
+        type: string
+        default: ""
+      postgres-image:
+        description: 起一个只绑 127.0.0.1 的 PostgreSQL 容器（如 postgres:18；空 = 不起）
+        type: string
+        default: ""
+      tool-ref:
+        description: 取 md5labs/.github 里检查脚本的版本；调用方把本工作流钉到某个提交时，这里填同一个提交
+        type: string
+        default: main
+      timeout-minutes:
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 取检查脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: md5labs/.github
+          ref: ${{ inputs.tool-ref }}
+          path: .pr-evidence-tool
+          sparse-checkout: .github/scripts
+
+      - name: 核 PR 描述（目标、验收清单、每条的证据）
+        id: parse
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: >-
+          python3 .pr-evidence-tool/.github/scripts/pr_evidence.py parse
+          --ids-out "$RUNNER_TEMP/spec-ids.txt" --github-output "$GITHUB_OUTPUT"
+
+      - if: steps.parse.outputs.has_spec == 'true' && inputs.setup-uv
+        uses: astral-sh/setup-uv@v6
+
+      - if: steps.parse.outputs.has_spec == 'true' && inputs.node-version-file != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+
+      - if: steps.parse.outputs.has_spec == 'true' && inputs.go-version-file != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          cache: false
+
+      - name: 起 PostgreSQL
+        if: steps.parse.outputs.has_spec == 'true' && inputs.postgres-image != ''
+        env:
+          IMAGE: ${{ inputs.postgres-image }}
+        run: |
+          cid=$(docker run -d --rm -e POSTGRES_USER=acceptance -e POSTGRES_PASSWORD=acceptance -e POSTGRES_DB=acceptance \
+            -p 127.0.0.1::5432 "$IMAGE" -c max_connections=200)
+          echo "ACCEPTANCE_PG_CID=$cid" >> "$GITHUB_ENV"
+          for _ in $(seq 60); do
+            docker exec "$cid" pg_isready -U acceptance -d acceptance -h 127.0.0.1 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec "$cid" pg_isready -U acceptance -d acceptance -h 127.0.0.1
+          port=$(docker port "$cid" 5432/tcp | head -1 | sed 's/.*://')
+          echo "ACCEPTANCE_PG_URL=postgresql://acceptance:acceptance@127.0.0.1:$port/acceptance" >> "$GITHUB_ENV"
+
+      - name: 单独跑一遍 spec 测试
+        if: steps.parse.outputs.has_spec == 'true'
+        env:
+          SPEC_COMMAND: ${{ inputs.spec-command }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          if [ -z "$SPEC_COMMAND" ]; then
+            echo "::error::验收清单里有 [spec] 条目，但本仓的调用文件没配 spec-command，没法跑。"
+            exit 1
+          fi
+          SPEC_IDS=$(tr '\n' ' ' < "$RUNNER_TEMP/spec-ids.txt")
+          JUNIT_DIR="$RUNNER_TEMP/junit"
+          mkdir -p "$JUNIT_DIR"
+          export SPEC_IDS JUNIT_DIR
+          # 退出码不在这里判：下一步逐条核 JUnit，名字写错、失败、跳过都会在那里报出来
+          set +e
+          bash -f -c "$SPEC_COMMAND"
+          echo "spec-command 退出码 $?"
+
+      - name: 逐条核 spec 测试真跑且通过
+        if: steps.parse.outputs.has_spec == 'true'
+        run: >-
+          python3 .pr-evidence-tool/.github/scripts/pr_evidence.py verify
+          --ids "$RUNNER_TEMP/spec-ids.txt" --junit-dir "$RUNNER_TEMP/junit"
+
+      - name: 停 PostgreSQL
+        if: always() && env.ACCEPTANCE_PG_CID != ''
+        run: docker rm -f "$ACCEPTANCE_PG_CID" >/dev/null && docker volume prune -f >/dev/null
