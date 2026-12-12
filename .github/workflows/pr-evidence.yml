@@ -4,7 +4,8 @@
 # .github/scripts/pr_evidence.py（只用标准库，测试在 tests/test_pr_evidence.py）。
 #
 # 各仓的调用文件只要几行（例子见 agent-platform 的 .github/workflows/pr-evidence.yml）：
-#   on: pull_request（types 带 edited，改 PR 描述会重跑）
+#   on: pull_request（types: opened, edited, synchronize, ready_for_review, reopened；带 edited 是因为证据常在 PR 开了以后才补，
+#   改 PR 描述要重跑。跑在 GitHub 托管机上的仓每次改描述都会算 Actions 分钟，先看实际用量，太多再去掉 edited）
 #   jobs.evidence.uses: md5labs/.github/.github/workflows/pr-evidence.yml@main
 # 检查名是「<调用方 job id> / check」，各仓统一用 job id「evidence」，组织级规则里要求的就是「evidence / check」。
 #
