@@ -5,8 +5,10 @@
 cwd 是被检查仓的检出目录。子命令：
   prep          算改动文件、标 AI 配置 / 扫描器配置改动，写 GITHUB_OUTPUT 和 summary
   pin-configs   PR 上把扫描器配置换回 base 分支的版本（base 没有就删掉），PR 不能自己关检查
-  gitleaks      PR 上扫净改动（merge-base..head 的 diff 新增行 + 改动文件在 head 的完整内容）；推送 / 定时扫整棵树；
-                git 出错、区间取不到、gitleaks 退出码不对、日志有 ERR、没报告都算没扫完（红）
+  gitleaks      PR 上扫净改动（merge-base..head 的 diff 新增行 + 改动文件在 head 的完整内容），只提示、不红；
+                推送 / 定时用 gitleaks dir 扫整棵树，有发现或没扫完（git 出错、区间取不到、退出码不对、日志有 ERR、没报告）红，
+                不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）；
+                推送改了仓根 .gitleaks.toml / .gitleaksignore 的按推送前的版本扫，并判红要人工确认
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
   zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
@@ -133,11 +135,13 @@ def is_ai_config(path: str) -> bool:
             or name in REGISTRY_CONFIG_NAMES)
 
 
-def pin_configs(base: str, root: str = ".") -> list[tuple[str, str]]:
-    """把工作树里的扫描器配置换成 base 的版本；base 没有的删掉。返回 [(路径, 'restored' | 'removed')]。"""
+def pin_configs(base: str, root: str = ".", only: frozenset[str] | None = None) -> list[tuple[str, str]]:
+    """把工作树里的扫描器配置换成 base 的版本；base 没有的删掉。返回 [(路径, 'restored' | 'removed')]。
+    only 给了就只处理这些路径（推送上只换仓根的 gitleaks 配置）。"""
     root_real = os.path.realpath(root)
-    base_cfg = {p for p in tree_files(base, cwd=root) if is_scanner_config(p)}
-    head_cfg = {p for p in tree_files("HEAD", cwd=root) if is_scanner_config(p)}
+    keep = (lambda p: p in only) if only is not None else is_scanner_config
+    base_cfg = {p for p in tree_files(base, cwd=root) if keep(p)}
+    head_cfg = {p for p in tree_files("HEAD", cwd=root) if keep(p)}
     done = []
     for path in sorted(base_cfg | head_cfg):
         target = os.path.join(root, path)
@@ -487,16 +491,35 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
     return None, stats
 
 
+# gitleaks dir 只从扫描根目录读这两个文件
+GITLEAKS_ROOT_CONFIGS = frozenset({".gitleaks.toml", ".gitleaksignore"})
+
+
 def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | None, dict]:
-    """返回 (出错原因或 None, 统计)。PR 上扫净改动，推送和定时扫当前整棵树。"""
+    """返回 (出错原因或 None, 统计)。PR 上扫净改动，推送和定时扫当前整棵树。
+
+    推送改了仓根 .gitleaks.toml / .gitleaksignore 的：先把这两个文件换回推送前（base）的版本再扫（base 没有就删掉），
+    统计里记 config_changed，由调用方判红要人工确认；定时 / 手动全量照用当前配置。"""
     if mode == "pr":
         return scan_pr(base, head, report)
+    stats: dict = {}
+    if mode == "push":
+        try:
+            changed = sorted(p for p in changed_files(base, head) if p in GITLEAKS_ROOT_CONFIGS)
+            if changed:
+                stats["config_changed"] = changed
+                pin_configs(base, only=GITLEAKS_ROOT_CONFIGS)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as e:
+            msg = e.stderr.decode("utf-8", "replace").strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
+            return f"推送前的扫描器配置取不到（{base[:10]}）：{msg[-300:]}", stats
     problem, _ = run_gitleaks_once(["dir", "."], report, cwd=os.getcwd())
-    return problem, {}
+    return problem, stats
 
 
-# PR 上的密钥扫描只提示、不挡（误红 / 假绿还没收敛，见仓里的跟踪 Issue）；推送 / 定时扫整棵树照常会红。
-GITLEAKS_PR_NOTE = "**PR 上的密钥扫描目前只提示，合并后推送主干的全量扫描会红。**"
+# PR 上的密钥扫描只提示、不挡（误红 / 假绿还没收敛，见仓里的跟踪 Issue）；推送 / 定时扫整棵树照常会红，
+# 但 gitleaks dir 不扫二进制文件，也跳过它默认放行的路径（锁文件、图片、pdf、node_modules 等）。
+GITLEAKS_PR_NOTE = ("**PR 上的密钥扫描目前只提示。合并后推送主干的全量扫描有发现会红，"
+                    "但不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）。**")
 
 
 def cmd_gitleaks() -> int:
@@ -516,6 +539,12 @@ def cmd_gitleaks() -> int:
         annotate(level, f"gitleaks 没扫完：{problem}", title="gitleaks")
         write_summary(note + ["## gitleaks", "", f"**没扫完：{problem}**", ""])
         return 0 if advisory else 1
+    cfg_changed = stats.get("config_changed") or []
+    if cfg_changed:
+        # 推送带进来的放行规则（.gitleaks.toml 的 allowlist、.gitleaksignore）可能把密钥藏掉：已用推送前的版本扫，另外要人看一眼
+        annotate("error", f"扫描器配置被改动，需人工确认：{'、'.join(cfg_changed)}（这次按推送前的版本扫）", title="gitleaks 配置")
+        note = ["**扫描器配置被改动，需人工确认：" + "、".join(md_code(p) for p in cfg_changed)
+                + "。这次按推送前的版本扫，确认改动无误后重跑或等下次推送 / 定时扫描。**", ""]
     with open(report) as fh:
         leaks = json.load(fh) or []
     if mode == "pr":
@@ -544,7 +573,7 @@ def cmd_gitleaks() -> int:
         lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(note + lines)
-    return 1 if leaks and not advisory else 0
+    return 1 if (leaks and not advisory) or cfg_changed else 0
 
 
 # ---------------------------------------------------------------- osv-scanner

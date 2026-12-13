@@ -296,11 +296,71 @@ class GitleaksRealTest(RepoCase):
 
     def test_push_full_tree_secret_is_red(self):
         """推送 / 定时扫整棵树，有发现照常红。"""
+        base = self.repo.commit("base")
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
-        rc, out = self.run_cmd("push", "", head)
+        rc, out = self.run_cmd("push", base, head)
         self.assertEqual(rc, 1, out)
         self.assertIn("::error file=conf.py,line=1,title=gitleaks::", out)
+
+    # 推送：这次推送改了仓根 .gitleaks.toml / .gitleaksignore 的，用推送前的版本扫，并出 error 要人工确认
+    ALLOW_ALL = "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''.*''']\n"
+
+    def test_push_with_allow_all_config_still_finds_secret_and_is_red(self):
+        base = self.repo.commit("base")
+        self.repo.write(".gitleaks.toml", self.ALLOW_ALL)
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("push turns gitleaks off")
+        rc, out = self.run_cmd("push", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error file=conf.py,line=1,title=gitleaks::", out)
+        self.assertIn("扫描器配置被改动，需人工确认", out)
+
+    def test_push_with_new_gitleaksignore_still_finds_secret_and_is_red(self):
+        base = self.repo.commit("base")
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("push ignores its own secret")
+        rc, out = self.run_cmd("push", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error file=conf.py,line=1,title=gitleaks::", out)
+        self.assertIn("扫描器配置被改动，需人工确认", out)
+
+    def test_push_config_change_without_secret_is_red_for_review(self):
+        base = self.repo.commit("base")
+        self.repo.write(".gitleaks.toml", "[extend]\nuseDefault = true\n")
+        head = self.repo.commit("harmless config change")
+        rc, out = self.run_cmd("push", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error title=gitleaks 配置::扫描器配置被改动，需人工确认", out)
+        self.assertNotIn("疑似密钥", out)
+
+    def test_push_without_config_change_uses_existing_ignore(self):
+        """推送没碰扫描器配置：照用仓里现有的 .gitleaksignore，已放行的误报不红。"""
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET)
+        base = self.repo.commit("existing ignored false positive")
+        self.repo.write("a.txt", "hello\n")
+        head = self.repo.commit("unrelated push")
+        rc, out = self.run_cmd("push", base, head)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("::error", out)
+
+    def test_push_with_unreadable_base_is_red(self):
+        """推送前的提交取不到（比如浅检出）：判没扫完、红，不拿推送后的配置凑合。"""
+        self.repo.write("conf.py", "x = 1\n")
+        head = self.repo.commit("head")
+        rc, out = self.run_cmd("push", "0123456789abcdef0123456789abcdef01234567", head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error title=gitleaks::gitleaks 没扫完：推送前的扫描器配置取不到", out)
+
+    def test_full_mode_uses_current_config(self):
+        """定时 / 手动全量：用主干现有配置（这里的 .gitleaksignore 放行了那一处）。"""
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("main as is")
+        rc, out = self.run_cmd("full", "", head)
+        self.assertEqual(rc, 0, out)
 
     def test_secret_only_in_removed_lines_is_green(self):
         """PR 删掉已有的密钥不算它带进来的（删掉的行不红）。"""
@@ -673,6 +733,40 @@ class ZizmorRealTest(RepoCase):
         rc, out = self.run_cmd({".github/workflows/broken.yml": "on: push\njobs:\n  a: [\n"})
         self.assertEqual(rc, 1, out)
         self.assertIn("zizmor 运行出错", out)
+
+
+class SummaryJobTest(unittest.TestCase):
+    """security.yml 里汇总 job 的内联脚本：PR 上 gitleaks 只提示、不计入红绿；推送 / 定时照常计入。"""
+
+    @staticmethod
+    def script() -> str:
+        import re
+        import textwrap
+        text = (ROOT / ".github" / "workflows" / "security.yml").read_text()
+        m = re.search(r"python3 - <<'PY'\n(.*?)\n[ ]*PY\n", text, re.S)
+        assert m, "security.yml 里找不到汇总 job 的内联脚本"
+        return textwrap.dedent(m.group(1))
+
+    def run_summary(self, mode, gitleaks_result):
+        needs = {"prep": {"result": "success"}, "gitleaks": {"result": gitleaks_result}, "osv": {"result": "success"},
+                 "zizmor": {"result": "skipped"}, "deps": {"result": "skipped"}}
+        with tempfile.TemporaryDirectory() as d:
+            summary = Path(d) / "s.md"
+            p = subprocess.run([sys.executable, "-I", "-c", self.script()], capture_output=True, text=True,
+                               env={"NEEDS": json.dumps(needs), "MODE": mode, "GITHUB_STEP_SUMMARY": str(summary)})
+            return p.returncode, p.stdout, summary.read_text()
+
+    def test_pr_gitleaks_failure_is_not_counted(self):
+        rc, out, summary = self.run_summary("pr", "failure")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("| gitleaks | failure（PR 上只提示，不计入） |", summary)
+        self.assertNotIn("::error", out)
+
+    def test_push_gitleaks_failure_is_red(self):
+        rc, out, summary = self.run_summary("push", "failure")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("不过：gitleaks", summary)
+        self.assertIn("::error title=security::", out)
 
 
 class RegistryConfigTest(unittest.TestCase):

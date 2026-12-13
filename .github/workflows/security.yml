@@ -9,13 +9,17 @@
 #   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
 #   gitleaks  PR 上扫「净改动」：git diff --text merge-base..head 的新增行（喂给 gitleaks stdin），再加上新增 / 改动的文件
 #             在 head 的完整内容（拷到临时目录扫，二进制文件逐个走 stdin），都不认行内 gitleaks:allow、不受 .gitattributes 影响；
-#             base / head 本地取不到算红，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫照红。
+#             base / head 本地取不到算没扫完，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫。
+#             PR 上的发现和没扫完目前都只提示（见下），PR 上 .gitleaks.toml / .gitleaksignore 换回 base 的版本。
 #             不扫中间提交：PR 里加了又删的密钥不在净改动里，由每周的 trufflehog 全历史扫描兜底（只认有效密钥）。
-#             推送和定时扫当前整棵树。误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
+#             推送和定时用 gitleaks dir 扫当前整棵树：gitleaks dir 不扫二进制文件，也跳过它默认放行的路径（锁文件、go.sum、
+#             图片、pdf、node_modules/ 等），这两类哪种模式都不覆盖。推送（base..head）改了仓根 .gitleaks.toml / .gitleaksignore 的，
+#             把这两个文件换回推送前的版本再扫（推送前没有就删掉），并出 error「扫描器配置被改动，需人工确认」、job 红；
+#             定时 / 手动全量照用主干现有配置。误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
 #             「文件:规则:起始行:内容哈希」，只放行改动文件里原有的发现，整段里碰到 PR 新增行的一律不放行；推送 / 定时是「文件:规则:行」。
 #             退出码不对、日志里有 ERR、没出报告都算没扫完。
 #             PR 上目前只提示：有发现、没扫完、扫描器崩溃都只出 warning annotation 和 summary，job 不红、汇总不计入；
-#             推送 / 定时扫整棵树，有发现或没扫完照常红（合并后推送主干时兜住）。
+#             推送 / 定时扫整棵树，有发现或没扫完照常红（合并后推送主干时兜住，二进制和默认放行路径除外）。
 #   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
@@ -154,12 +158,12 @@ jobs:
     steps:
       # 完整检出（不用 blob:none）：PR 上 base、head 和它们的 merge-base 的内容都在本地，扫描时不向远端补取。
       # 检出到单独的子目录：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓（partial clone），
-      # 在那上面再检出照样缺文件内容。推送和定时只扫当前整棵树，浅检出就够。
+      # 在那上面再检出照样缺文件内容。推送上也要完整检出：改了 gitleaks 配置时要取推送前的版本。定时 / 手动只扫当前整棵树，浅检出就够。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prep.outputs.head }}
           path: gitleaks-src
-          fetch-depth: ${{ needs.prep.outputs.mode == 'pr' && '0' || '1' }}
+          fetch-depth: ${{ needs.prep.outputs.mode == 'full' && '1' || '0' }}
           persist-credentials: false
 
       - name: 取检查脚本（本工作流同一提交的 .github/scripts）
