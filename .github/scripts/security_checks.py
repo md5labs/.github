@@ -202,7 +202,6 @@ def cmd_prep() -> int:
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _LOG_ERR = re.compile(r"(^|\s)(ERR|FTL|FATAL|ERROR)(\s|$)")
-_SCANNED = re.compile(r"scanned ~(\d+) bytes")
 # 和 git 一样：前 8000 字节里有 NUL 就当二进制
 _BINARY_PROBE = 8000
 
@@ -220,12 +219,7 @@ def gitleaks_problem(rc: int, stderr: str, report_exists: bool) -> str | None:
     return None
 
 
-def gitleaks_scanned_bytes(stderr: str) -> int | None:
-    m = _SCANNED.search(_ANSI.sub("", stderr))
-    return int(m.group(1)) if m else None
-
-
-# --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数；--log-level info：日志里要有「scanned ~N bytes」。
+# --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数；--log-level info：日志里留「scanned ~N bytes」，排查时看。
 # PR 模式的中间报告不带 --redact（要拿原文算指纹里的哈希），只写在临时目录，汇总时自己打码；不开 --verbose，日志里没有原文。
 GITLEAKS_COMMON = ["--no-banner", "--no-color", "--exit-code", "2", "--log-level", "info",
                    "--ignore-gitleaks-allow", "--report-format", "json"]
@@ -237,8 +231,8 @@ def gitleaks_env() -> dict:
 
 
 def run_gitleaks_once(args: list[str], report: str, *, cwd: str, stdin: bytes | None = None,
-                      expect_bytes: int | None = None, redact: bool = True) -> tuple[str | None, list]:
-    """跑一次 gitleaks，返回 (出错原因或 None, 发现列表)。expect_bytes > 0 时日志里扫描的字节数也要 > 0。"""
+                      redact: bool = True) -> tuple[str | None, list]:
+    """跑一次 gitleaks，返回 (出错原因或 None, 发现列表)。"""
     if os.path.exists(report):
         os.unlink(report)
     p = subprocess.run(["gitleaks", *args, *GITLEAKS_COMMON, *(["--redact"] if redact else []), "--report-path", report], input=stdin if stdin is not None else b"",
@@ -248,12 +242,6 @@ def run_gitleaks_once(args: list[str], report: str, *, cwd: str, stdin: bytes | 
     problem = gitleaks_problem(p.returncode, stderr, os.path.exists(report))
     if problem:
         return problem, []
-    scanned = gitleaks_scanned_bytes(stderr)
-    if expect_bytes:
-        if scanned is None:
-            return "日志里没有扫描字节数（scanned ~N bytes）", []
-        if scanned == 0:
-            return f"输入 {expect_bytes} 字节，gitleaks 却报扫描 0 字节", []
     try:
         with open(report) as fh:
             leaks = json.load(fh) or []
@@ -445,7 +433,7 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
         ign = ["--gitleaks-ignore-path", noignore]
         part = os.path.join(tmp, "part.json")
         # 1) 净改动：只认 diff 里新增的行（删掉的、上下文行里的不算这个 PR 带进来的）
-        problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=diff, expect_bytes=len(diff), redact=False)
+        problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=diff, redact=False)
         if problem:
             return f"扫 diff：{problem}", stats
         new_lines = diff_new_lines(diff)
@@ -476,15 +464,14 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
                     fh.write(content)
                 text_bytes += len(content)
             if text_bytes or len(one_by_one) < len(files):
-                problem, leaks = run_gitleaks_once(["dir", *cfg, *ign, "."], part, cwd=root, expect_bytes=text_bytes, redact=False)
+                problem, leaks = run_gitleaks_once(["dir", *cfg, *ign, "."], part, cwd=root, redact=False)
                 if problem:
                     return f"扫改动文件：{problem}", stats
                 for l in leaks:
                     add(l, str(l.get("File", "")).removeprefix("./"), int(l.get("StartLine") or 0), int(l.get("EndLine") or 0))
             stats["binary"] = sum(1 for p, c in one_by_one if b"\0" in c[:_BINARY_PROBE])
             for path, content in one_by_one:
-                problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=content, expect_bytes=len(content),
-                                                   redact=False)
+                problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=content, redact=False)
                 if problem:
                     return f"扫文件 {path}：{problem}", stats
                 for l in leaks:
@@ -508,15 +495,27 @@ def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | No
     return problem, {}
 
 
+# PR 上的密钥扫描只提示、不挡（误红 / 假绿还没收敛，见仓里的跟踪 Issue）；推送 / 定时扫整棵树照常会红。
+GITLEAKS_PR_NOTE = "**PR 上的密钥扫描目前只提示，合并后推送主干的全量扫描会红。**"
+
+
 def cmd_gitleaks() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
+    advisory = mode == "pr"
+    level = "warning" if advisory else "error"
+    note = [GITLEAKS_PR_NOTE, ""] if advisory else []
     report = os.path.join(reports_dir(), "gitleaks.json")
-    problem, stats = run_gitleaks(mode, base, head, report)
+    try:
+        problem, stats = run_gitleaks(mode, base, head, report)
+    except Exception as e:  # PR 上扫描器自己崩了也只告警；推送 / 定时照常抛出、判红
+        if not advisory:
+            raise
+        problem, stats = f"扫描出错：{type(e).__name__}: {e}", {}
     if problem:
-        annotate("error", f"gitleaks 没扫完：{problem}", title="gitleaks")
-        write_summary(["## gitleaks", "", f"**没扫完：{problem}**", ""])
-        return 1
+        annotate(level, f"gitleaks 没扫完：{problem}", title="gitleaks")
+        write_summary(note + ["## gitleaks", "", f"**没扫完：{problem}**", ""])
+        return 0 if advisory else 1
     with open(report) as fh:
         leaks = json.load(fh) or []
     if mode == "pr":
@@ -540,12 +539,12 @@ def cmd_gitleaks() -> int:
             if len(leaks) > 300:
                 lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} |")
             for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
-                annotate("error", f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
+                annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
         lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
-    write_summary(lines)
-    return 1 if leaks else 0
+    write_summary(note + lines)
+    return 1 if leaks and not advisory else 0
 
 
 # ---------------------------------------------------------------- osv-scanner

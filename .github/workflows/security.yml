@@ -11,9 +11,11 @@
 #             在 head 的完整内容（拷到临时目录扫，二进制文件逐个走 stdin），都不认行内 gitleaks:allow、不受 .gitattributes 影响；
 #             base / head 本地取不到算红，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫照红。
 #             不扫中间提交：PR 里加了又删的密钥不在净改动里，由每周的 trufflehog 全历史扫描兜底（只认有效密钥）。
-#             推送和定时扫当前整棵树。有发现就红（误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
-#             「文件:规则:起始行:内容哈希」，只放行改动文件里原有的发现，整段里碰到 PR 新增行的一律不放行；推送 / 定时是「文件:规则:行」）；
-#             退出码不对、日志里有 ERR、没出报告、有输入却报扫描 0 字节都算没扫完，也红。
+#             推送和定时扫当前整棵树。误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
+#             「文件:规则:起始行:内容哈希」，只放行改动文件里原有的发现，整段里碰到 PR 新增行的一律不放行；推送 / 定时是「文件:规则:行」。
+#             退出码不对、日志里有 ERR、没出报告都算没扫完。
+#             PR 上目前只提示：有发现、没扫完、扫描器崩溃都只出 warning annotation 和 summary，job 不红、汇总不计入；
+#             推送 / 定时扫整棵树，有发现或没扫完照常红（合并后推送主干时兜住）。
 #   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
@@ -25,7 +27,7 @@
 #             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
 #             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
-#   security  汇总：上面任一红它就红，被跳过的不算红。以后当必过检查用。
+#   security  汇总：上面任一红它就红，被跳过的不算红，PR 上 gitleaks 的结果不计入。以后当必过检查用。
 #
 # 各仓的调用文件写法：
 #   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
@@ -188,7 +190,9 @@ jobs:
           BASE: ${{ needs.prep.outputs.base }}
         run: python3 -I "$SECURITY_TOOL" pin-configs
 
+      # PR 上只提示：装不上、扫描器崩溃都不让 job 变红（扫描步骤会把没扫完写成 warning）
       - name: 装 gitleaks（校验 SHA-256）
+        continue-on-error: ${{ needs.prep.outputs.mode == 'pr' }}
         run: |
           set -euo pipefail
           [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
@@ -201,6 +205,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: 扫密钥
+        continue-on-error: ${{ needs.prep.outputs.mode == 'pr' }}
         working-directory: gitleaks-src
         env:
           MODE: ${{ needs.prep.outputs.mode }}
@@ -295,10 +300,13 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 15
     steps:
-      # 完整检出：PR 上要从 base 取扫描器配置的内容，不带令牌也不用按需补取
+      # 完整检出（不用 blob:none、不带令牌）：PR 上 pin-configs 要从 base 取扫描器配置的内容，全在本地才不用向远端补取。
+      # 检出到单独的子目录，理由同 gitleaks：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓（partial clone），
+      # 在那上面再检出照样缺历史文件内容，pin-configs 去补取又没有令牌，会报缺对象。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prep.outputs.head }}
+          path: zizmor-src
           fetch-depth: 0
           persist-credentials: false
 
@@ -325,6 +333,7 @@ jobs:
 
       - name: PR 上把扫描器配置换回 base 的版本（PR 不能自己关检查）
         if: needs.prep.outputs.mode == 'pr'
+        working-directory: zizmor-src
         env:
           BASE: ${{ needs.prep.outputs.base }}
         run: python3 -I "$SECURITY_TOOL" pin-configs
@@ -343,6 +352,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: 审 GitHub Actions 配置
+        working-directory: zizmor-src
         env:
           MODE: ${{ needs.prep.outputs.mode }}
           BASE: ${{ needs.prep.outputs.base }}
@@ -424,16 +434,22 @@ jobs:
       - name: 汇总
         env:
           NEEDS: ${{ toJSON(needs) }}
+          MODE: ${{ needs.prep.outputs.mode }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS"])
           names = {"prep": "改动范围", "gitleaks": "gitleaks", "osv": "osv-scanner", "zizmor": "zizmor", "deps": "新依赖闸"}
+          # PR 上的 gitleaks 只提示，不计入红绿（推送 / 定时照常计入）
+          advisory = {"gitleaks"} if os.environ.get("MODE") == "pr" else set()
           lines = ["## security 汇总", "", "| 检查 | 结果 |", "|---|---|"]
           bad = []
           for job, info in needs.items():
               result = info.get("result", "unknown")
+              if job in advisory:
+                  lines.append(f"| {names.get(job, job)} | {result}（PR 上只提示，不计入） |")
+                  continue
               lines.append(f"| {names.get(job, job)} | {result} |")
               if result not in ("success", "skipped"):
                   bad.append(names.get(job, job))
