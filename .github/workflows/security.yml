@@ -1,0 +1,773 @@
+# 安全检查（md5labs 各仓共用的可复用工作流）。
+# 每个 PR、每次推默认分支、每周一定时跑一遍不调模型的确定性扫描，结果只进 job summary 和 artifact（不上传 SARIF，
+# 不需要任何仓库 secret）。五项检查加一个汇总：
+#   prep      算这次要看的改动范围（PR：merge-base..head；推送：before..after；定时 / 手动：全量）；
+#             改动碰了 AI 配置或钩子（.claude/、.mcp.json、AGENTS.md、CLAUDE.md、.agents/、.githooks/、任何 hooks 目录）时
+#             在 summary 顶部和 annotation 里标出来，只提醒、不红。
+#   gitleaks  PR 上只扫 base..head 新增的提交；推送和定时扫当前整棵树。有发现就红（误报用仓根 .gitleaksignore 按指纹忽略）。
+#   osv       PR 上分别扫 base 和 head 的锁文件，只在「head 新出现、HIGH 或 CRITICAL、有修复版本」时红，其余进 summary；
+#             推送和定时只出 summary。
+#   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
+#   deps      新依赖闸（只在 PR 上、锁文件有变动时）：锁文件里新出现的包名必须写进 PR 描述（Dependabot 的 PR 免这条），
+#             npm / PyPI 上的包首次发布要满 24 小时；registry 查不到或请求失败也算红，并写明原因。
+#   security  汇总：上面任一红它就红，被跳过的不算红。以后当必过检查用。
+#
+# 各仓的调用文件（例子见 md5labs/agent-platform 的 .github/workflows/security.yml）：
+#   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
+#   jobs.security.uses: md5labs/.github/.github/workflows/security.yml@<提交 SHA>
+#   with.runs-on: 和该仓 CI 一样的 runner 标签（JSON 字符串）
+# 检查名是「security / security」。
+#
+# 扫描器是官方发布的二进制，版本和 SHA-256 钉在下面的 env 里（gitleaks / osv-scanner 取自各自发布的 checksums 文件，
+# zizmor 的发布没有 checksums 文件，取 GitHub 发布页给这个文件记的 sha256 摘要），下载后先校验再用，只放在 runner 的
+# temp 目录，job 结束由 runner 清掉。升级时三样一起改：版本号、下载地址里的版本、SHA-256。
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
+        type: string
+        default: '"ubuntu-latest"'
+      summary-detail:
+        description: >-
+          false 时，已有问题（不是这个 PR 带进来的）在 summary 里只写数量和类型，不写文件、包名和位置；按公开仓对待的仓用。
+          这个 PR 自己带进来、导致变红的问题照常写明。
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OSV_SCANNER_VERSION: 2.7.1
+  OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  ZIZMOR_VERSION: 1.33.1
+  ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+  # osv-scanner 认得的锁文件（按文件名，任何目录；node_modules 下的不算）
+  LOCKFILE_RE: '(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|composer\.lock|Gemfile\.lock)$'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prep:
+    name: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.range.outputs.mode }}
+      base: ${{ steps.range.outputs.base }}
+      head: ${{ steps.range.outputs.head }}
+      github_changed: ${{ steps.range.outputs.github_changed }}
+      lock_changed: ${{ steps.range.outputs.lock_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: 算改动范围，标出 AI 配置改动
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mode=full
+          base=
+          case "$EVENT" in
+            pull_request|pull_request_target)
+              mode=pr
+              base=$(git merge-base "$PR_BASE_SHA" "$HEAD_SHA") || { echo "::error::找不到 PR 的 base（$PR_BASE_SHA）和 head 的共同祖先"; exit 1; } ;;
+            push)
+              if [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                mode=push
+                base=$(git merge-base "$BEFORE" "$HEAD_SHA") || { echo "::error::找不到推送前（$BEFORE）和推送后的共同祖先"; exit 1; }
+              fi ;;
+          esac
+          {
+            echo "mode=$mode"
+            echo "base=$base"
+            echo "head=$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
+          MODE="$mode" BASE="$base" python3 - <<'PY'
+          import os, re, subprocess
+          mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
+          lock_re = re.compile(os.environ["LOCKFILE_RE"])
+          files = []
+          if mode != "full":
+              out = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", base, head],
+                                   check=True, capture_output=True).stdout
+              files = [f for f in out.decode("utf-8", "replace").split("\0") if f]
+
+          def is_ai_config(path):
+              parts = path.split("/")
+              dirs, name = parts[:-1], parts[-1]
+              return (name in (".mcp.json", "AGENTS.md", "CLAUDE.md")
+                      or any(d in (".claude", ".agents", ".githooks", "hooks") for d in dirs))
+
+          def prop(s):
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+          ai = [f for f in files if is_ai_config(f)]
+          github_changed = any(f.startswith(".github/") for f in files)
+          lock_changed = any(lock_re.search(f) and "/node_modules/" not in "/" + f for f in files)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"github_changed={str(github_changed).lower()}\nlock_changed={str(lock_changed).lower()}\n")
+          scope = {"pr": "这个 PR（merge-base..head）", "push": "这次推送", "full": "全量（定时 / 手动）"}[mode]
+          lines = []
+          if ai:
+              lines += ["> [!WARNING]", f"> **这次改动碰了 AI 配置 / 钩子文件（{len(ai)} 个），合并前请人看一眼：**", ">"]
+              lines += [f"> - `{f}`" for f in ai]
+              lines.append("")
+              for f in ai:
+                  print(f"::warning file={prop(f)},title=AI 配置改动::改了 AI 配置 / 钩子文件 {f}，合并前请人看一眼")
+          lines += ["## 安全检查", "", f"- 范围：{scope}", f"- 改动文件：{len(files)} 个"
+                    + ("" if mode != "full" else "（全量模式不算改动）"),
+                    f"- 改了 .github/：{'是' if github_changed else '否'}；改了锁文件：{'是' if lock_changed else '否'}", ""]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+  gitleaks:
+    name: gitleaks
+    needs: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      # PR 上要按需从远端补取历史提交里的文件内容（blob:none），所以这里保留检出时写入的只读令牌；
+      # job 结束时 checkout 的收尾步骤会把它清掉，扫描器不执行仓里的任何代码。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取历史文件内容，见上面的注释
+
+      - name: 装 gitleaks（校验 SHA-256）
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/gitleaks.tar.gz" "$url" || { echo "::error::下载 gitleaks 失败：$url"; exit 1; }
+          echo "$GITLEAKS_SHA256  $bin/gitleaks.tar.gz" | sha256sum -c --quiet - || { echo "::error::gitleaks 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$bin/gitleaks.tar.gz" -C "$bin" gitleaks
+          rm -f "$bin/gitleaks.tar.gz"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 扫密钥
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/security-reports"; mkdir -p "$out"
+          report="$out/gitleaks.json"
+          common=(--no-banner --redact --exit-code 2 --log-level warn --report-format json --report-path "$report")
+          rc=0
+          if [ "$MODE" = pr ]; then
+            gitleaks git "${common[@]}" --log-opts="$BASE..$HEAD_SHA" . || rc=$?
+          else
+            gitleaks dir "${common[@]}" . || rc=$?
+          fi
+          if [ "$rc" != 0 ] && [ "$rc" != 2 ]; then
+            echo "::error::gitleaks 运行出错（退出码 $rc），没扫完"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import collections, json, os, sys
+          mode, detail = os.environ["MODE"], os.environ["DETAIL"] == "true"
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "security-reports", "gitleaks.json")) as fh:
+              leaks = json.load(fh) or []
+          def prop(s):
+              return str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+          scope = "这个 PR 新增的提交" if mode == "pr" else "当前整棵树"
+          lines = ["## gitleaks", "", f"范围：{scope}。发现 **{len(leaks)}** 处疑似密钥。", ""]
+          if leaks:
+              by_rule = collections.Counter(l.get("RuleID", "?") for l in leaks)
+              lines += ["| 规则 | 数量 |", "|---|---|"] + [f"| {r} | {n} |" for r, n in by_rule.most_common()] + [""]
+              # PR 上的发现是这个 PR 自己带进来的，照常写位置；已有的问题按 summary-detail 决定写不写
+              if detail or mode == "pr":
+                  lines += ["| 文件 | 行 | 规则 | 提交 |", "|---|---|---|---|"]
+                  for l in leaks[:300]:
+                      lines.append(f"| `{l.get('File', '')}` | {l.get('StartLine', '')} | {l.get('RuleID', '')} | {str(l.get('Commit', ''))[:10]} |")
+                  if len(leaks) > 300:
+                      lines.append(f"| … | | 另有 {len(leaks) - 300} 处见 artifact | |")
+                  for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
+                      print(f"::error file={prop(l.get('File', ''))},line={l.get('StartLine', 1)},title=gitleaks::疑似密钥（{l.get('RuleID', '')}）")
+                  lines.append("")
+              lines.append("确认是误报的，把 report 里的 Fingerprint 加进仓根 `.gitleaksignore`；真密钥先作废再从历史里清掉。")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          sys.exit(1 if leaks else 0)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security-gitleaks
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  osv:
+    name: osv-scanner
+    needs: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      # 要按需从远端补取 base 的锁文件（blob:none），理由同 gitleaks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取历史文件内容，见上面的注释
+
+      - name: 装 osv-scanner（校验 SHA-256）
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/google/osv-scanner/releases/download/v$OSV_SCANNER_VERSION/osv-scanner_linux_amd64"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/osv-scanner" "$url" || { echo "::error::下载 osv-scanner 失败：$url"; exit 1; }
+          echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c --quiet - || { echo "::error::osv-scanner 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          chmod +x "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 扫锁文件里的已知漏洞
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          LOCK_CHANGED: ${{ needs.prep.outputs.lock_changed }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections, json, os, re, subprocess, sys
+
+          mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
+          detail = os.environ["DETAIL"] == "true"
+          compare = mode == "pr" and os.environ["LOCK_CHANGED"] == "true"
+          lock_re = re.compile(os.environ["LOCKFILE_RE"])
+          tmp = os.environ["RUNNER_TEMP"]
+          out_dir = os.path.join(tmp, "security-reports"); os.makedirs(out_dir, exist_ok=True)
+          summary = []
+
+          def fail(msg):
+              msg = " | ".join(line for line in msg.splitlines() if line.strip())
+              print("::error title=osv-scanner::" + msg.replace("%", "%25"))
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write("## osv-scanner\n\n" + "\n".join(summary) + f"\n\n**没扫完：{msg}**\n")
+              sys.exit(1)
+
+          def lockfiles(tree):
+              out = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", tree], check=True, capture_output=True).stdout
+              return sorted(p for p in out.decode("utf-8", "replace").split("\0")
+                            if p and lock_re.search(p) and "/node_modules/" not in "/" + p)
+
+          def extract(tree, files, root):
+              for f in files:
+                  data = subprocess.run(["git", "show", f"{tree}:{f}"], check=True, capture_output=True).stdout
+                  os.makedirs(os.path.dirname(os.path.join(root, f)) or root, exist_ok=True)
+                  with open(os.path.join(root, f), "wb") as fh:
+                      fh.write(data)
+
+          def scan(root, files, label):
+              if not files:
+                  return {}
+              args = ["osv-scanner", "scan", "source", "--format", "json", "--no-resolve", "--no-call-analysis=all"]
+              for f in files:
+                  name = f.rsplit("/", 1)[-1]
+                  # requirements-dev.txt 这类非标准文件名要显式指定解析器
+                  args += ["-L", f"requirements.txt:{f}" if name.startswith("requirements") and name != "requirements.txt" else f]
+              p = subprocess.run(args, cwd=root, capture_output=True, text=True)
+              with open(os.path.join(out_dir, f"osv-{label}.json"), "w") as fh:
+                  fh.write(p.stdout)
+              # 0 没漏洞，1 有漏洞，128 没找到可扫的包；其余是出错（含网络失败）
+              if p.returncode not in (0, 1, 128):
+                  fail(f"osv-scanner 扫 {label} 出错（退出码 {p.returncode}）：" + " | ".join(p.stderr.strip().splitlines()[-2:]))
+              if p.returncode == 128 or not p.stdout.strip():
+                  return {}
+              return collect(json.loads(p.stdout), root)
+
+          def severity(group, vulns):
+              try:
+                  score = float(group.get("max_severity") or "")
+              except ValueError:
+                  score = None
+              if score is not None:
+                  return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MEDIUM" if score >= 4 else "LOW" if score > 0 else "UNKNOWN"
+              labels = {str((vulns.get(i, {}).get("database_specific") or {}).get("severity", "")).upper() for i in group.get("ids", [])}
+              for lvl in ("CRITICAL", "HIGH", "MODERATE", "MEDIUM", "LOW"):
+                  if lvl in labels:
+                      return "MEDIUM" if lvl == "MODERATE" else lvl
+              return "UNKNOWN"
+
+          def norm(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def has_fix(group, vulns, name):
+              for i in group.get("ids", []):
+                  for aff in vulns.get(i, {}).get("affected", []) or []:
+                      if norm((aff.get("package") or {}).get("name", "")) != norm(name):
+                          continue
+                      for rng in aff.get("ranges", []) or []:
+                          if any("fixed" in ev for ev in rng.get("events", []) or []):
+                              return True
+              return False
+
+          def collect(doc, root):
+              found = {}
+              for res in doc.get("results", []) or []:
+                  src = os.path.relpath(res["source"]["path"], root)
+                  for p in res.get("packages", []) or []:
+                      pkg = p.get("package", {})
+                      vulns = {v["id"]: v for v in p.get("vulnerabilities", []) or []}
+                      for g in p.get("groups", []) or []:
+                          gid = sorted(g.get("ids", ["?"]))[0]
+                          key = (pkg.get("ecosystem", ""), norm(pkg.get("name", "")), gid)
+                          found[key] = {"src": src, "eco": pkg.get("ecosystem", ""), "name": pkg.get("name", ""),
+                                        "version": pkg.get("version", ""), "id": gid,
+                                        "aliases": [a for a in g.get("aliases", []) if a != gid],
+                                        "sev": severity(g, vulns), "fix": has_fix(g, vulns, pkg.get("name", ""))}
+              return found
+
+          head_files = lockfiles(head)
+          summary.append(f"锁文件：{len(head_files)} 个。")
+          head_found = scan(os.getcwd(), head_files, "head")
+          new_keys = set()
+          if compare:
+              base_root = os.path.join(tmp, "security-osv-base")
+              base_files = lockfiles(base)
+              extract(base, base_files, base_root)
+              base_found = scan(base_root, base_files, "base")
+              new_keys = set(head_found) - set(base_found)
+              summary.append(f"对比 base（{base[:10]}）和 head（{head[:10]}）：head 新出现 {len(new_keys)} 条。")
+          elif mode == "pr":
+              summary.append("这个 PR 没改锁文件，只扫 head，不会因为已有问题变红。")
+          else:
+              summary.append("推送 / 定时只出清单，不变红。")
+
+          blocking = sorted((head_found[k] for k in new_keys
+                             if head_found[k]["sev"] in ("HIGH", "CRITICAL") and head_found[k]["fix"]),
+                            key=lambda f: (f["src"], f["name"], f["id"]))
+          others = [f for k, f in head_found.items() if f not in blocking]
+          lines = ["## osv-scanner", ""] + summary + [""]
+          if blocking:
+              lines += [f"**这个 PR 新带进来 {len(blocking)} 个 HIGH / CRITICAL 且有修复版本的漏洞：**", "",
+                        "| 锁文件 | 包 | 版本 | 漏洞 | 严重度 |", "|---|---|---|---|---|"]
+              for f in blocking:
+                  ids = ", ".join([f["id"]] + f["aliases"][:2])
+                  lines.append(f"| `{f['src']}` | {f['name']} | {f['version']} | {ids} | {f['sev']} |")
+                  print(f"::error title=osv-scanner::{f['name']}@{f['version']}（{f['src']}）有 {f['sev']} 漏洞 {f['id']}，已有修复版本，请升级")
+              lines.append("")
+          sev_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+          if others:
+              cnt = collections.Counter((f["eco"], f["sev"]) for f in others)
+              lines += [f"其余发现 {len(others)} 条（已有的，或严重度 / 修复版本不到变红的线）：", "",
+                        "| 生态 | 严重度 | 数量 | 其中有修复版本 |", "|---|---|---|---|"]
+              for (eco, sev), n in sorted(cnt.items(), key=lambda kv: (kv[0][0], sev_order.index(kv[0][1]))):
+                  fixable = sum(1 for f in others if f["eco"] == eco and f["sev"] == sev and f["fix"])
+                  lines.append(f"| {eco} | {sev} | {n} | {fixable} |")
+              lines.append("")
+              if detail:
+                  lines += ["<details><summary>明细</summary>", "", "| 锁文件 | 包 | 版本 | 漏洞 | 严重度 | 有修复 |", "|---|---|---|---|---|---|"]
+                  for f in sorted(others, key=lambda f: (sev_order.index(f["sev"]), f["src"], f["name"]))[:300]:
+                      lines.append(f"| `{f['src']}` | {f['name']} | {f['version']} | {f['id']} | {f['sev']} | {'是' if f['fix'] else '否'} |")
+                  if len(others) > 300:
+                      lines.append(f"| … | 另有 {len(others) - 300} 条见 artifact | | | | |")
+                  lines += ["", "</details>", ""]
+          elif not blocking:
+              lines.append("没有已知漏洞。")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          sys.exit(1 if blocking else 0)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security-osv
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  zizmor:
+    name: zizmor
+    needs: prep
+    if: needs.prep.outputs.mode == 'full' || needs.prep.outputs.github_changed == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: 装 zizmor（校验 SHA-256）
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/zizmorcore/zizmor/releases/download/v$ZIZMOR_VERSION/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/zizmor.tar.gz" "$url" || { echo "::error::下载 zizmor 失败：$url"; exit 1; }
+          echo "$ZIZMOR_SHA256  $bin/zizmor.tar.gz" | sha256sum -c --quiet - || { echo "::error::zizmor 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$bin/zizmor.tar.gz" -C "$bin"
+          rm -f "$bin/zizmor.tar.gz"
+          [ -x "$bin/zizmor" ] || { echo "::error::zizmor 压缩包里没有 zizmor 可执行文件"; exit 1; }
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 审 GitHub Actions 配置
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/security-reports"; mkdir -p "$out"
+          rc=0
+          zizmor --offline --no-exit-codes --format json . > "$out/zizmor.json" 2> "$out/zizmor.log" || rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "::error::zizmor 运行出错（退出码 $rc）：$(tail -c 600 "$out/zizmor.log" | tr '\n' ' ')"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import collections, json, os, subprocess, sys
+          mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
+          detail = os.environ["DETAIL"] == "true"
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "security-reports", "zizmor.json")) as fh:
+              findings = [f for f in json.load(fh) if not f.get("ignored")]
+          changed = None
+          if mode != "full":
+              out = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", base, head], check=True, capture_output=True).stdout
+              changed = {p for p in out.decode("utf-8", "replace").split("\0") if p}
+
+          def prop(s):
+              return str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+          def primary(f):
+              for loc in f.get("locations", []):
+                  sym = loc.get("symbolic", {})
+                  if sym.get("kind") == "Primary":
+                      path = (sym.get("key", {}).get("Local") or {}).get("verbatim_path", "")
+                      path = path[2:] if path.startswith("./") else path
+                      row = ((loc.get("concrete") or {}).get("location") or {}).get("start_point", {}).get("row", 0) + 1
+                      return path, row
+              return "", 0
+
+          rows = []
+          for f in findings:
+              path, row = primary(f)
+              sev = f.get("determinations", {}).get("severity", "Unknown")
+              blocks = sev == "High" and (changed is None or path in changed)
+              rows.append({"ident": f.get("ident", "?"), "desc": f.get("desc", ""), "sev": sev,
+                           "conf": f.get("determinations", {}).get("confidence", ""), "path": path, "row": row, "blocks": blocks})
+          blocking = [r for r in rows if r["blocks"]]
+          others = [r for r in rows if not r["blocks"]]
+          scope = "全量" if mode == "full" else "改到的 .github 文件里的 high 才变红"
+          lines = ["## zizmor", "", f"范围：{scope}。发现 {len(rows)} 条，变红 {len(blocking)} 条。", ""]
+          if blocking and not detail and mode == "full":
+              cnt = collections.Counter(r["ident"] for r in blocking)
+              lines += ["变红的（只写数量和类型）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
+          elif blocking:
+              lines += ["| 文件 | 行 | 规则 | 说明 | 把握 |", "|---|---|---|---|---|"]
+              for r in blocking:
+                  lines.append(f"| `{r['path']}` | {r['row']} | {r['ident']} | {r['desc']} | {r['conf']} |")
+                  print(f"::error file={prop(r['path'])},line={r['row']},title=zizmor {r['ident']}::{r['desc']}（high）")
+              lines.append("")
+          if others:
+              cnt = collections.Counter((r["sev"], r["ident"]) for r in others)
+              order = ["High", "Medium", "Low", "Informational", "Unknown"]
+              lines += ["其余发现（不变红）：", "", "| 严重度 | 规则 | 数量 |", "|---|---|---|"]
+              for (sev, ident), n in sorted(cnt.items(), key=lambda kv: (order.index(kv[0][0]) if kv[0][0] in order else 9, kv[0][1])):
+                  lines.append(f"| {sev} | {ident} | {n} |")
+              lines.append("")
+              if detail:
+                  lines += ["<details><summary>明细</summary>", "", "| 文件 | 行 | 严重度 | 规则 |", "|---|---|---|---|"]
+                  lines += [f"| `{r['path']}` | {r['row']} | {r['sev']} | {r['ident']} |" for r in others[:300]]
+                  lines += ["", "</details>", ""]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          sys.exit(1 if blocking else 0)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security-zizmor
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  deps:
+    name: new-deps
+    needs: prep
+    if: needs.prep.outputs.mode == 'pr' && needs.prep.outputs.lock_changed == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      # 要按需从远端补取 base 的锁文件（blob:none），理由同 gitleaks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取 base 的锁文件，见上面的注释
+
+      - name: 新依赖闸（写进描述、首次发布满 24 小时）
+        env:
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures, datetime, json, os, re, subprocess, sys, time, tomllib
+          import urllib.error, urllib.parse, urllib.request
+
+          base, head = os.environ["BASE"], os.environ["HEAD_SHA"]
+          body = (os.environ.get("PR_BODY") or "").lower()
+          dependabot = os.environ.get("PR_AUTHOR") == "dependabot[bot]"
+          min_age = datetime.timedelta(hours=24)
+          now = datetime.datetime.now(datetime.timezone.utc)
+          parsed_re = re.compile(r"(^|/)(package-lock\.json|pnpm-lock\.yaml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod)$")
+          unparsed_re = re.compile(os.environ["LOCKFILE_RE"])
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+          def lockfiles(tree):
+              return sorted(p for p in git("ls-tree", "-r", "-z", "--name-only", tree).decode("utf-8", "replace").split("\0")
+                            if p and unparsed_re.search(p) and "/node_modules/" not in "/" + p)
+
+          NPM_REGISTRY = "https://registry.npmjs.org/"
+
+          def npm_lock(text):
+              doc = json.loads(text)
+              if "packages" in doc:
+                  for key, v in doc["packages"].items():
+                      if "node_modules/" not in key or v.get("link"):
+                          continue  # 根项目和工作区包
+                      resolved = v.get("resolved", "")
+                      yield "npm", v.get("name") or key.rsplit("node_modules/", 1)[1], not resolved or resolved.startswith(NPM_REGISTRY)
+              else:  # lockfileVersion 1
+                  stack = [doc.get("dependencies") or {}]
+                  while stack:
+                      for name, v in stack.pop().items():
+                          resolved, version = v.get("resolved", ""), v.get("version", "")
+                          if version.startswith(("file:", "link:")):
+                              continue
+                          yield "npm", name, not resolved or resolved.startswith(NPM_REGISTRY)
+                          stack.append(v.get("dependencies") or {})
+
+          def pnpm_lock(text):
+              in_packages = False
+              for line in text.splitlines():
+                  if line and not line[0].isspace():
+                      in_packages = line.rstrip() == "packages:"
+                      continue
+                  m = in_packages and re.match(r"^  (['\"]?)(.+?)\1:\s*$", line)
+                  if not m:
+                      continue
+                  key = re.sub(r"\(.*$", "", m.group(2).lstrip("/"))
+                  at = key.rfind("@")
+                  if at <= 0:
+                      continue
+                  name, ver = key[:at], key[at + 1:]
+                  if ver.startswith(("link:", "file:", "workspace:")):
+                      continue
+                  yield "npm", name, not ("://" in ver or ver.startswith(("git", "github:")))
+
+          def uv_lock(text):
+              for p in tomllib.loads(text).get("package", []):
+                  src = p.get("source", {})
+                  if any(k in src for k in ("editable", "virtual", "directory", "path")):
+                      continue  # 仓里自己的包
+                  yield "PyPI", p["name"], src.get("registry", "").rstrip("/") == "https://pypi.org/simple"
+
+          def poetry_lock(text):
+              for p in tomllib.loads(text).get("package", []):
+                  kind = (p.get("source") or {}).get("type")
+                  if kind in ("directory", "file"):
+                      continue
+                  yield "PyPI", p["name"], not kind
+
+          def requirements(text):
+              for raw in text.splitlines():
+                  line = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+                  if not line or line.startswith(("#", "-", ".", "/")) or "://" in line.split("@")[0]:
+                      continue
+                  m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", line)
+                  if m:
+                      yield "PyPI", m.group(1), not m.group(3).lstrip().startswith("@")
+
+          def go_mod(text):
+              in_require = False
+              for raw in text.splitlines():
+                  line = raw.split("//", 1)[0].strip()
+                  if in_require:
+                      if line == ")":
+                          in_require = False
+                      elif line:
+                          yield "Go", line.split()[0], False
+                  elif re.match(r"^require\s*\($", line):
+                      in_require = True
+                  elif line.startswith("require "):
+                      yield "Go", line.split()[1], False
+
+          PARSERS = {"package-lock.json": npm_lock, "pnpm-lock.yaml": pnpm_lock, "uv.lock": uv_lock,
+                     "poetry.lock": poetry_lock, "go.mod": go_mod}
+
+          def norm(eco, name):
+              return re.sub(r"[-_.]+", "-", name).lower() if eco == "PyPI" else name.lower()
+
+          def collect(tree):
+              found, skipped = {}, []
+              for path in lockfiles(tree):
+                  if not parsed_re.search(path):
+                      skipped.append(path)
+                      continue
+                  fname = path.rsplit("/", 1)[-1]
+                  parser = PARSERS.get(fname, requirements)
+                  try:
+                      text = git("show", f"{tree}:{path}").decode("utf-8")
+                      for eco, name, on_registry in parser(text):
+                          item = found.setdefault((eco, norm(eco, name)), {"eco": eco, "name": name, "registry": False, "files": set()})
+                          item["registry"] |= on_registry
+                          item["files"].add(path)
+                  except Exception as e:  # 解析不了不能放过
+                      print(f"::error title=新依赖闸::解析 {path}（{tree[:10]}）失败：{e}")
+                      sys.exit(1)
+              return found, skipped
+
+          base_pkgs, _ = collect(base)
+          head_pkgs, skipped = collect(head)
+          new = [head_pkgs[k] for k in sorted(set(head_pkgs) - set(base_pkgs))]
+
+          def in_body(eco, name):
+              parts = re.split(r"[-_.]+", name.lower()) if eco == "PyPI" else [name.lower()]
+              pat = r"[-_.]+".join(re.escape(p) for p in parts)
+              return re.search(r"(?<![a-z0-9_.@/-])" + pat + r"(?![a-z0-9_/-])(?!\.[a-z0-9])", body) is not None
+
+          class NotFound(Exception):
+              pass
+
+          def fetch_json(url, accept):
+              last = None
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "md5labs-security-check"})
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          raise NotFound(url)
+                      last = f"HTTP {e.code}"
+                      if e.code < 500 and e.code != 429:
+                          break
+                  except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                      last = f"{type(e).__name__}: {e}"
+                  time.sleep(3 * (attempt + 1))
+              raise RuntimeError(f"{url} 请求失败：{last}")
+
+          def first_published(eco, name):
+              if eco == "npm":
+                  doc = fetch_json(NPM_REGISTRY + urllib.parse.quote(name, safe="@"), "application/json")
+                  created = (doc.get("time") or {}).get("created")
+                  stamps = [created] if created else []
+              else:
+                  doc = fetch_json(f"https://pypi.org/simple/{norm(eco, name)}/", "application/vnd.pypi.simple.v1+json")
+                  stamps = [f["upload-time"] for f in doc.get("files", []) if f.get("upload-time")]
+              if not stamps:
+                  raise RuntimeError("registry 返回里没有发布时间")
+              return min(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")) for s in stamps)
+
+          def check(item):
+              problems, published = [], ""
+              if not dependabot and not in_body(item["eco"], item["name"]):
+                  problems.append("没写进 PR 描述")
+              if item["eco"] in ("npm", "PyPI") and item["registry"]:
+                  where = "npm" if item["eco"] == "npm" else "PyPI"
+                  try:
+                      t = first_published(item["eco"], item["name"])
+                      published = t.strftime("%Y-%m-%d %H:%M UTC")
+                      if now - t < min_age:
+                          problems.append(f"{where} 上首次发布不满 24 小时（{published}）")
+                  except NotFound:
+                      problems.append(f"{where} 上查不到这个包")
+                  except Exception as e:
+                      problems.append(f"查 {where} 失败：{e}")
+              else:
+                  published = "不查（不是 npm / PyPI 公共源的包）"
+              return item, published, problems
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              results = list(pool.map(check, new))
+
+          bad = [r for r in results if r[2]]
+          lines = ["## 新依赖闸", "",
+                   f"锁文件里新出现 {len(new)} 个包名，不过 {len(bad)} 个。"
+                   + ("（Dependabot 的 PR，免「写进描述」这条。）" if dependabot else ""), ""]
+          if results:
+              lines += ["| 包 | 生态 | 首次发布 | 结论 |", "|---|---|---|---|"]
+              for item, published, problems in results:
+                  lines.append(f"| {item['name']} | {item['eco']} | {published or '-'} | {'；'.join(problems) or '通过'} |")
+              lines.append("")
+          if bad and not dependabot:
+              lines.append("新依赖要在 PR 描述里写出包名（说明为什么要加），并等它在 registry 上首次发布满 24 小时再合。")
+          if skipped:
+              lines.append("下列锁文件格式本闸不解析，里面的新包没核：" + "、".join(f"`{p}`" for p in skipped))
+              print("::warning title=新依赖闸::有锁文件格式本闸不解析，里面的新包没核：" + ", ".join(skipped))
+          for item, _, problems in bad:
+              msg = f"{item['name']}（{item['eco']}，{'、'.join(sorted(item['files']))}）：{'；'.join(problems)}"
+              print("::error title=新依赖闸::" + msg.replace("%", "%25").replace("\n", " "))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          sys.exit(1 if bad else 0)
+          PY
+
+  security:
+    name: security
+    needs: [prep, gitleaks, osv, zizmor, deps]
+    if: always()
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - name: 汇总
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          names = {"prep": "改动范围", "gitleaks": "gitleaks", "osv": "osv-scanner", "zizmor": "zizmor", "deps": "新依赖闸"}
+          lines = ["## security 汇总", "", "| 检查 | 结果 |", "|---|---|"]
+          bad = []
+          for job, info in needs.items():
+              result = info.get("result", "unknown")
+              lines.append(f"| {names.get(job, job)} | {result} |")
+              if result not in ("success", "skipped"):
+                  bad.append(names.get(job, job))
+          lines += ["", f"**不过：{'、'.join(bad)}**" if bad else "全部通过（跳过的不算红）。"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          if bad:
+              print(f"::error title=security::不过的检查：{'、'.join(bad)}")
+          sys.exit(1 if bad else 0)
+          PY
