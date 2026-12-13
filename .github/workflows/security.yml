@@ -7,20 +7,23 @@
 #             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）、registry 配置（.npmrc、.yarnrc、
 #             .yarnrc.yml、pnpm-workspace.yaml、pip.conf、uv.toml）时，在 summary 顶部和 annotation 里标出来，只提醒、不红。
 #   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
-#   gitleaks  PR 上只扫 base..head 新增的提交（先用 git rev-list 验证区间可用）；推送和定时扫当前整棵树。有发现就红
+#   gitleaks  PR 上只扫 base..head 新增的提交（先用 git rev-list 验证区间可用；合并提交按第一个父提交出改动、强制按文本出 diff、
+#             不认行内 gitleaks:allow）；推送和定时扫当前整棵树。有发现就红
 #             （误报用仓根 .gitleaksignore 按指纹忽略）；退出码不对、日志里有 ERR、没出报告都算没扫完，也红。
 #   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
+#             收集全部输入（不按 .gitignore 跳过）、语法错的文件直接红，行内 # zizmor: ignore 和配置里的 ignore 规则都不算数。
 #   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时
 #             （npmmirror 等同步 npm 的镜像按包名去 npm 查），registry 查不到、请求重试 3 次仍失败、来源认不出
-#             （git、tarball 地址、私有源、registry 配置指到别处、requirements 里白名单以外的选项）都算红，并写明原因；
+#             （git、tarball 地址、私有源、registry 配置指到别处——锁文件写了镜像地址的也算，npm 会按配置换源——、
+#             requirements 里白名单以外的选项）都算红，并写明原因；
 #             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
 #             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
 #   security  汇总：上面任一红它就红，被跳过的不算红。以后当必过检查用。
 #
-# 各仓的调用文件（例子见 md5labs/agent-platform 的 .github/workflows/security.yml）：
+# 各仓的调用文件写法：
 #   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
 #   concurrency 只取消 PR 上的旧运行：cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 #   （推送上的运行要跑完，被取消的那次推送的新依赖不会再有人查）

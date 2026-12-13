@@ -234,7 +234,8 @@ def gitleaks_problem(rc: int, stderr: str, report_exists: bool) -> str | None:
 
 def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | None, int | None]:
     """返回 (出错原因或 None, PR 区间的提交数)。"""
-    common = ["--no-banner", "--no-color", "--redact", "--exit-code", "2", "--log-level", "warn",
+    # --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数
+    common = ["--no-banner", "--no-color", "--redact", "--exit-code", "2", "--log-level", "warn", "--ignore-gitleaks-allow",
               "--report-format", "json", "--report-path", report]
     commits = None
     if mode == "pr":
@@ -246,7 +247,8 @@ def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | No
             with open(report, "w") as fh:
                 fh.write("[]")
             return None, 0
-        args = ["gitleaks", "git", *common, f"--log-opts={base}..{head}", "."]
+        # --diff-merges=first-parent：合并提交里夹带的改动也扫；--text：PR 自加 .gitattributes「-diff」也照样出文本
+        args = ["gitleaks", "git", *common, f"--log-opts=--diff-merges=first-parent --text {base}..{head}", "."]
     else:
         args = ["gitleaks", "dir", *common, "."]
     if os.path.exists(report):
@@ -465,7 +467,11 @@ def cmd_zizmor() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
     out = reports_dir()
-    p = subprocess.run(["zizmor", "--offline", "--no-exit-codes", "--format", "json", "."], capture_output=True, text=True)
+    # --collect=all：不按 .gitignore 跳过文件；--strict-collection：语法 / schema 错的文件直接报错（判红），不是警告后跳过；
+    # --no-ignores：行内 # zizmor: ignore 由 PR 自己写，不算数（配置文件里的 ignore 规则也一并不认）
+    p = subprocess.run(["zizmor", "--offline", "--no-exit-codes", "--collect=all", "--strict-collection", "--no-ignores",
+                        "--format", "json", "."],
+                       capture_output=True, text=True)
     with open(os.path.join(out, "zizmor.json"), "w") as fh:
         fh.write(p.stdout)
     with open(os.path.join(out, "zizmor.log"), "w") as fh:
@@ -475,7 +481,7 @@ def cmd_zizmor() -> int:
         annotate("error", msg, title="zizmor")
         write_summary(["## zizmor", "", f"**没扫完：{msg}**", ""])
         return 1
-    findings = [f for f in json.loads(p.stdout) if not f.get("ignored")]
+    findings = json.loads(p.stdout)  # 带 ignored 标记的也照样计入
     changed = None if mode == "full" else set(changed_files(base, head))
     rows = []
     for f in findings:
@@ -699,7 +705,8 @@ def npm_source(name: str, resolved: str, version: str = "", ov: dict | None = No
     if not resolved:
         return npm_config_source(name, ov)  # 没写 resolved：从配置的 registry 装，按包名查 npm
     if npm_tarball_ok(name, version, resolved):
-        return CHECK
+        # npm 默认会把锁文件里 npmjs 的地址换成配置的 registry（replace-registry-host），配置改了源就不能信 resolved
+        return npm_config_source(name, ov)
     return f"unknown:{resolved}"
 
 
@@ -766,7 +773,7 @@ def pnpm_source(name: str, ver: str, res: dict, ov: dict | None = None) -> str:
     if set(res) == {"integrity"}:
         return npm_config_source(name, ov)
     if set(res) <= {"integrity", "tarball"} and "tarball" in res and npm_tarball_ok(name, ver, res["tarball"]):
-        return CHECK
+        return npm_config_source(name, ov)
     return "unknown:" + ", ".join(f"{k}={v}" for k, v in sorted(res.items()) if k != "integrity")
 
 

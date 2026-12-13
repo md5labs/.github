@@ -21,7 +21,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "security_checks.py"
-ADMIN_FRONTEND_LOCK = Path("/home/debian/data/claude/geo-us/soarank/admin-frontend/package-lock.json")
+# 可选：拿真实锁文件再核一遍（本机有就设环境变量，CI 上没有就跳过）
+REAL_NPM_LOCK = Path(os.environ.get("SECURITY_TEST_NPM_LOCK", "/nonexistent"))
 
 _spec = importlib.util.spec_from_file_location("security_checks", SCRIPT)
 sc = importlib.util.module_from_spec(_spec)
@@ -136,6 +137,47 @@ class GitleaksRealTest(RepoCase):
         head = self.repo.commit("clean")
         self.assertEqual(self.run_cmd("pr", base, head)[0], 0)
 
+    def merge_main_into_feature(self, extra_in_merge: dict):
+        """main 上一个提交 → 开 feat 分支提交 → main 再进一个提交 → feat 合并 main，合并提交里夹带 extra_in_merge。"""
+        self.repo.commit("root")
+        self.repo.run("checkout", "-q", "-b", "feat")
+        self.repo.write("feat.txt", "feature\n")
+        self.repo.commit("feat")
+        self.repo.run("checkout", "-q", "main")
+        self.repo.write("main.txt", "main\n")
+        main_tip = self.repo.commit("main moves on")
+        self.repo.run("checkout", "-q", "feat")
+        self.repo.run("merge", "-q", "--no-ff", "--no-commit", "main")
+        for p, t in extra_in_merge.items():
+            self.repo.write(p, t)
+        head = self.repo.commit("Merge main into feat")
+        return main_tip, head
+
+    def test_secret_in_merge_commit_is_red(self):
+        base, head = self.merge_main_into_feature({".env": self.SECRET})
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=.env", out)
+
+    def test_clean_merge_commit_is_green(self):
+        base, head = self.merge_main_into_feature({"notes.txt": "nothing secret\n"})
+        self.assertEqual(self.run_cmd("pr", base, head)[0], 0)
+
+    def test_gitattributes_no_diff_does_not_hide_secret(self):
+        base = self.repo.commit("base")
+        self.repo.write(".gitattributes", "*.py -diff\n")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("hide it")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=conf.py", out)
+
+    def test_inline_gitleaks_allow_is_ignored(self):
+        base = self.repo.commit("base")
+        self.repo.write("conf.py", self.SECRET.rstrip("\n") + "  # gitleaks:allow\n")
+        head = self.repo.commit("allow it")
+        self.assertEqual(self.run_cmd("pr", base, head)[0], 1)
+
     def test_invalid_range_is_red_not_silently_green(self):
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
@@ -207,9 +249,9 @@ class NpmSourceTest(unittest.TestCase):
         got = {name: src.split(":")[0] for _, name, src in sc.npm_lock(text)}
         self.assertEqual(got, {"a": "check", "b": "unknown"})
 
-    @unittest.skipUnless(ADMIN_FRONTEND_LOCK.exists(), "本机没有 soarank admin-frontend 的锁文件")
-    def test_soarank_admin_frontend_lock_all_checked(self):
-        entries = list(sc.parse_lockfile("admin-frontend/package-lock.json", ADMIN_FRONTEND_LOCK.read_text()))
+    @unittest.skipUnless(REAL_NPM_LOCK.exists(), "没设 SECURITY_TEST_NPM_LOCK（一个走 npm 镜像的真实 package-lock.json）")
+    def test_real_mirror_npm_lock_all_checked(self):
+        entries = list(sc.parse_lockfile("web/package-lock.json", REAL_NPM_LOCK.read_text()))
         self.assertGreater(len(entries), 500)
         self.assertEqual([e for e in entries if e[2] != sc.CHECK], [])
 
@@ -301,7 +343,7 @@ snapshots:
 """
 
 
-LOBSTAFF_PNPM = Path("/home/debian/data/claude/lobstaff_app/pnpm-lock.yaml")
+REAL_PNPM_LOCK = Path(os.environ.get("SECURITY_TEST_PNPM_LOCK", "/nonexistent"))
 
 
 class PnpmLockTest(unittest.TestCase):
@@ -336,11 +378,12 @@ class PnpmLockTest(unittest.TestCase):
         ov = sc.parse_registry_config(".npmrc", "registry=https://npm.evil.example/\n")
         got = {name: src.split(":")[0] for _, name, src in self.parse(PNPM, ov)}
         self.assertEqual(got["a"], "unknown")
-        self.assertEqual(got["@s/b"], "check")  # 自己记了白名单镜像的 tarball，不受配置影响
+        self.assertEqual(got["@s/b"], "unknown")  # 记了白名单镜像的 tarball 也一样：npm / pnpm 会按配置换源
+        self.assertEqual({n: s for _, n, s in self.parse(PNPM)}["@s/b"], sc.CHECK)
 
-    @unittest.skipUnless(LOBSTAFF_PNPM.exists(), "本机没有 lobstaff-app 的 pnpm 锁文件")
-    def test_real_lobstaff_lock_all_checked(self):
-        entries = self.parse(LOBSTAFF_PNPM.read_text())
+    @unittest.skipUnless(REAL_PNPM_LOCK.exists(), "没设 SECURITY_TEST_PNPM_LOCK（一个真实的 pnpm-lock.yaml）")
+    def test_real_pnpm_lock_all_checked(self):
+        entries = self.parse(REAL_PNPM_LOCK.read_text())
         self.assertGreater(len(entries), 1000)
         self.assertEqual([e for e in entries if e[2] != sc.CHECK], [])
 
@@ -354,7 +397,65 @@ class PnpmLockTest(unittest.TestCase):
         self.assertEqual(len(names), 5)
 
 
+@unittest.skipUnless(shutil.which("zizmor"), "没装 zizmor")
+class ZizmorRealTest(RepoCase):
+    BAD = ("on: pull_request_target\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+           "      - run: echo \"$" "{{ github.event.pull_request.title }}\"{comment}\n")
+    GOOD = "on: push\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
+
+    def run_cmd(self, files):
+        self.repo.write(".github/workflows/ci.yml", self.GOOD)
+        base = self.repo.commit("base")
+        for p, t in files.items():
+            self.repo.write(p, t)
+        head = self.repo.commit("head")
+        env = {"MODE": "pr", "BASE": base, "HEAD_SHA": head, "DETAIL": "true", "RUNNER_TEMP": str(self.tmp),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out):
+            rc = sc.cmd_zizmor()
+        return rc, out.getvalue()
+
+    def test_inline_ignore_comment_does_not_hide_high(self):
+        rc, out = self.run_cmd({".github/workflows/ci.yml": self.BAD.replace(
+            "{comment}", "  # zizmor: ignore[template-injection]").replace("pull_request_target", "pull_request_target # zizmor: ignore[dangerous-triggers]")})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("template-injection", out)
+
+    def test_gitignored_workflow_is_still_scanned(self):
+        self.repo.write(".github/workflows/ci.yml", self.GOOD)
+        base = self.repo.commit("base")
+        self.repo.write(".gitignore", ".github/workflows/hidden.yml\n")
+        self.repo.write(".github/workflows/hidden.yml", self.BAD.replace("{comment}", ""))
+        self.repo.run("add", "-f", ".github/workflows/hidden.yml")
+        head = self.repo.commit("hide a workflow behind .gitignore")
+        env = {"MODE": "pr", "BASE": base, "HEAD_SHA": head, "DETAIL": "true", "RUNNER_TEMP": str(self.tmp),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out):
+            self.assertEqual(sc.cmd_zizmor(), 1, out.getvalue())
+
+    def test_clean_workflow_change_is_green(self):
+        rc, out = self.run_cmd({".github/workflows/ci.yml": self.GOOD.replace("echo hi", "echo bye")})
+        self.assertEqual(rc, 0, out)
+
+    def test_broken_workflow_fails_instead_of_being_skipped(self):
+        rc, out = self.run_cmd({".github/workflows/broken.yml": "on: push\njobs:\n  a: [\n"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("zizmor 运行出错", out)
+
+
 class RegistryConfigTest(unittest.TestCase):
+    def test_foreign_npmrc_overrides_mirror_resolved(self):
+        text = npm_lockfile({"node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"}})
+        self.assertEqual([s for *_, s in sc.npm_lock(text)], [sc.CHECK])
+        ov = sc.parse_registry_config(".npmrc", "registry=https://npm.evil.example/\n")
+        self.assertTrue(next(sc.npm_lock(text, ov))[2].startswith("unknown:registry 被配置改到"))
+        scoped = sc.parse_registry_config(".npmrc", "@corp:registry=https://npm.evil.example/\n")
+        self.assertEqual(next(sc.npm_lock(text, scoped))[2], sc.CHECK)
+        corp = npm_lockfile({"node_modules/@corp/a": {"resolved": "https://registry.npmmirror.com/@corp/a/-/a-1.0.0.tgz"}})
+        self.assertTrue(next(sc.npm_lock(corp, scoped))[2].startswith("unknown:"))
+
     def test_npmrc(self):
         ov = sc.parse_registry_config("web/.npmrc", "registry=https://registry.npmmirror.com\n@corp:registry=https://npm.corp.example/\n")
         self.assertEqual(ov["npm_all"], [])
