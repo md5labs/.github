@@ -19,6 +19,7 @@ import codecs
 import collections
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -224,8 +225,9 @@ def gitleaks_scanned_bytes(stderr: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-# --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数；--log-level info：日志里要有「scanned ~N bytes」
-GITLEAKS_COMMON = ["--no-banner", "--no-color", "--redact", "--exit-code", "2", "--log-level", "info",
+# --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数；--log-level info：日志里要有「scanned ~N bytes」。
+# PR 模式的中间报告不带 --redact（要拿原文算指纹里的哈希），只写在临时目录，汇总时自己打码；不开 --verbose，日志里没有原文。
+GITLEAKS_COMMON = ["--no-banner", "--no-color", "--exit-code", "2", "--log-level", "info",
                    "--ignore-gitleaks-allow", "--report-format", "json"]
 
 
@@ -235,11 +237,11 @@ def gitleaks_env() -> dict:
 
 
 def run_gitleaks_once(args: list[str], report: str, *, cwd: str, stdin: bytes | None = None,
-                      expect_bytes: int | None = None) -> tuple[str | None, list]:
+                      expect_bytes: int | None = None, redact: bool = True) -> tuple[str | None, list]:
     """跑一次 gitleaks，返回 (出错原因或 None, 发现列表)。expect_bytes > 0 时日志里扫描的字节数也要 > 0。"""
     if os.path.exists(report):
         os.unlink(report)
-    p = subprocess.run(["gitleaks", *args, *GITLEAKS_COMMON, "--report-path", report], input=stdin if stdin is not None else b"",
+    p = subprocess.run(["gitleaks", *args, *GITLEAKS_COMMON, *(["--redact"] if redact else []), "--report-path", report], input=stdin if stdin is not None else b"",
                        capture_output=True, cwd=cwd, env=gitleaks_env())
     stderr = p.stderr.decode("utf-8", "replace")
     sys.stderr.write(stderr)
@@ -295,9 +297,10 @@ def _unquote_git_path(s: bytes) -> str:
 _HUNK = re.compile(rb"^@@+ (?:-\d+(?:,(\d+))? )+\+(\d+)(?:,(\d+))? @@")
 
 
-def diff_added_lines(diff: bytes) -> dict[int, tuple[str, int]]:
-    """统一 diff 的第几行（从 1 数，和 gitleaks stdin 的 StartLine 一致）→ (head 里的文件, 行号)，只收新增的「+」行。"""
-    out: dict[int, tuple[str, int]] = {}
+def diff_new_lines(diff: bytes) -> dict[int, tuple[str, int, bool]]:
+    """统一 diff 的第几行（从 1 数，和 gitleaks stdin 的 StartLine 一致）→ (head 里的文件, 行号, 是不是新增的「+」行)。
+    只收 head 一侧有的行（新增行和上下文行），删掉的行、文件头、hunk 头不收。"""
+    out: dict[int, tuple[str, int, bool]] = {}
     path = None
     new_left = old_left = 0
     new_no = 0
@@ -306,7 +309,7 @@ def diff_added_lines(diff: bytes) -> dict[int, tuple[str, int]]:
             tag = line[:1]
             if tag == b"+":
                 if path is not None:
-                    out[i] = (path, new_no)
+                    out[i] = (path, new_no, True)
                 new_no += 1
                 new_left -= 1
             elif tag == b"-":
@@ -314,6 +317,8 @@ def diff_added_lines(diff: bytes) -> dict[int, tuple[str, int]]:
             elif tag == b"\\":
                 pass
             else:  # 上下文行（空格开头；--text 下空行可能连空格都没有）
+                if path is not None:
+                    out[i] = (path, new_no, False)
                 new_no += 1
                 new_left -= 1
                 old_left -= 1
@@ -371,6 +376,11 @@ def head_files(mb: str, head: str, cwd=None) -> list[tuple[str, bytes]]:
     return out
 
 
+def secret_hash(secret: str) -> str:
+    """指纹里的内容哈希：匹配到的原文的 SHA-256 前 16 位（原文不落盘、不进报告）。"""
+    return hashlib.sha256(secret.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
 def load_ignore(path: str) -> set[str]:
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -403,9 +413,24 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
 
     added_at: set[tuple[str, int]] = set()  # PR 新增的行（diff 里的「+」行），填好之后才调 add
 
-    def add(leak: dict, path: str, line: int) -> None:
-        leak = dict(leak, File=path, StartLine=line, Fingerprint=f"{path}:{leak.get('RuleID', '')}:{line}")
-        found.setdefault((path, line, leak.get("RuleID", "")), leak)
+    def add(leak: dict, path: str, start: int, end: int, added: bool | None = None, from_diff: bool = False) -> None:
+        """记一条发现（head 里的文件、起止行）。整段 [start, end] 里有任一行是 PR 新增的，就算新增、不按指纹放行。"""
+        secret = str(leak.get("Secret", ""))
+        rule = leak.get("RuleID", "")
+        if added is None:
+            added = any((path, n) in added_at for n in range(start, max(start, end) + 1))
+        leak = dict(leak, File=path, StartLine=start, EndLine=max(start, end),
+                    Fingerprint=f"{path}:{rule}:{start}:{secret_hash(secret)}", Secret="REDACTED", _added=added, _diff=from_diff)
+        for k in ("Match", "Line"):
+            if isinstance(leak.get(k), str) and secret:
+                leak[k] = leak[k].replace(secret, "REDACTED")
+        prev = found.get((path, start, rule))
+        if prev is not None:
+            # 同一处既从 diff 又从文件内容扫到：指纹用文件内容那份（diff 里每行带「+」，哈希对不上以后的扫描），新增与否取并
+            keep = prev if leak["_diff"] else leak
+            keep["_added"] = prev["_added"] or leak["_added"]
+            leak = keep
+        found[(path, start, rule)] = leak
 
     if not diff and not files:
         with open(report, "w") as fh:
@@ -420,15 +445,17 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
         ign = ["--gitleaks-ignore-path", noignore]
         part = os.path.join(tmp, "part.json")
         # 1) 净改动：只认 diff 里新增的行（删掉的、上下文行里的不算这个 PR 带进来的）
-        problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=diff, expect_bytes=len(diff))
+        problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=diff, expect_bytes=len(diff), redact=False)
         if problem:
             return f"扫 diff：{problem}", stats
-        added = diff_added_lines(diff)
-        added_at.update(added.values())
+        new_lines = diff_new_lines(diff)
+        added_at.update((p, n) for p, n, is_added in new_lines.values() if is_added)
         for l in leaks:
-            hit = added.get(int(l.get("StartLine") or 0))
-            if hit:
-                add(l, *hit)
+            # 按整段映射：段里任一行是新增的才算这个 PR 带进来的；位置取段里 head 一侧的第一行和最后一行
+            s = int(l.get("StartLine") or 0)
+            span = [new_lines[i] for i in range(s, max(s, int(l.get("EndLine") or s)) + 1) if i in new_lines]
+            if any(is_added for _, _, is_added in span):
+                add(l, span[0][0], span[0][1], span[-1][1], added=True, from_diff=True)
         # 2) 新增 / 改动文件在 head 的完整内容（拷进临时目录扫，不受 .gitattributes 影响）。
         #    拷贝里不放仓根的 .gitleaks.toml / .gitleaksignore（gitleaks dir 会读扫描根目录里的这两个文件，PR 不能借此改规则），
         #    它们和二进制文件（gitleaks dir 按文件类型会跳过）一起逐个走 stdin 扫。
@@ -449,23 +476,25 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
                     fh.write(content)
                 text_bytes += len(content)
             if text_bytes or len(one_by_one) < len(files):
-                problem, leaks = run_gitleaks_once(["dir", *cfg, *ign, "."], part, cwd=root, expect_bytes=text_bytes)
+                problem, leaks = run_gitleaks_once(["dir", *cfg, *ign, "."], part, cwd=root, expect_bytes=text_bytes, redact=False)
                 if problem:
                     return f"扫改动文件：{problem}", stats
                 for l in leaks:
-                    add(l, str(l.get("File", "")).removeprefix("./"), int(l.get("StartLine") or 0))
+                    add(l, str(l.get("File", "")).removeprefix("./"), int(l.get("StartLine") or 0), int(l.get("EndLine") or 0))
             stats["binary"] = sum(1 for p, c in one_by_one if b"\0" in c[:_BINARY_PROBE])
             for path, content in one_by_one:
-                problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=content, expect_bytes=len(content))
+                problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=content, expect_bytes=len(content),
+                                                   redact=False)
                 if problem:
                     return f"扫文件 {path}：{problem}", stats
                 for l in leaks:
-                    add(l, path, int(l.get("StartLine") or 0))
-    # .gitleaksignore 只放行不是这个 PR 新增的行（改动文件里原有的误报）；PR 新增行上的发现一律不按指纹放行，
-    # 不然 PR 在已被忽略的那一行换一个新密钥也能过
+                    add(l, path, int(l.get("StartLine") or 0), int(l.get("EndLine") or 0))
+    # .gitleaksignore 只放行不是这个 PR 新增的发现（改动文件里原有的误报）；整段里碰到新增行的一律不按指纹放行，
+    # 不然 PR 在已被忽略的那一行换一个新密钥也能过。指纹里带匹配内容的哈希，换了内容指纹就变。
     ignore = load_ignore(os.path.join(repo, ".gitleaksignore"))
-    leaks = [l for l in found.values()
-             if (l["File"], l["StartLine"]) in added_at or l["Fingerprint"] not in ignore]
+    leaks = [l for l in found.values() if l["_added"] or l["Fingerprint"] not in ignore]
+    for l in leaks:
+        del l["_added"], l["_diff"]
     with open(report, "w") as fh:
         json.dump(leaks, fh, ensure_ascii=False, indent=1)
     return None, stats
@@ -513,7 +542,7 @@ def cmd_gitleaks() -> int:
             for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
                 annotate("error", f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
-        lines.append("确认是误报的，把 report 里的 Fingerprint（`文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
+        lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(lines)
     return 1 if leaks else 0
