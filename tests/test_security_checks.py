@@ -74,27 +74,49 @@ class RepoCase(unittest.TestCase):
 
 # ---------------------------------------------------------------- 1. gitleaks：区间校验、出错判红
 
-class VerifyRangeTest(RepoCase):
-    def test_valid_range_counts_commits(self):
+class PrRangeTest(RepoCase):
+    def test_valid_range_returns_merge_base(self):
         base = self.repo.commit("base")
         self.repo.write("a.txt", "1")
-        self.repo.commit("one")
-        head = self.repo.commit("two")
-        self.assertEqual(sc.verify_range(base, head), 2)
-
-    def test_empty_range_is_zero(self):
-        head = self.repo.commit("only")
-        self.assertEqual(sc.verify_range(head, head), 0)
+        head = self.repo.commit("one")
+        self.assertEqual(sc.pr_range(base, head), base)
 
     def test_unknown_base_raises(self):
         head = self.repo.commit("only")
         with self.assertRaises(sc.RangeError):
-            sc.verify_range("0123456789abcdef0123456789abcdef01234567", head)
+            sc.pr_range("0123456789abcdef0123456789abcdef01234567", head)
 
     def test_missing_base_raises(self):
         head = self.repo.commit("only")
         with self.assertRaises(sc.RangeError):
-            sc.verify_range("", head)
+            sc.pr_range("", head)
+
+
+class DiffAddedLinesTest(unittest.TestCase):
+    def test_maps_only_added_lines_to_head_line_numbers(self):
+        diff = (b"diff --git a/x.py b/x.py\n"      # 1
+                b"index 1..2 100644\n"             # 2
+                b"--- a/x.py\n"                    # 3
+                b"+++ b/x.py\n"                    # 4
+                b"@@ -1,3 +1,4 @@\n"               # 5
+                b" keep\n"                         # 6  head 第 1 行
+                b"-old\n"                          # 7
+                b"+new1\n"                         # 8  head 第 2 行
+                b"++++ looks like a header\n"      # 9  head 第 3 行（内容以 +++ 开头）
+                b" tail\n"                         # 10 head 第 4 行
+                b"diff --git a/gone.txt b/gone.txt\n"
+                b"deleted file mode 100644\n"
+                b"--- a/gone.txt\n"
+                b"+++ /dev/null\n"
+                b"@@ -1 +0,0 @@\n"
+                b"-bye\n"
+                b"diff --git a/\"sp\\tace.txt\" b/\"sp\\tace.txt\"\n"   # 17
+                b"new file mode 100644\n"
+                b"--- /dev/null\n"
+                b"+++ \"b/sp\\tace.txt\"\n"                       # 20
+                b"@@ -0,0 +1 @@\n"
+                b"+hello\n")                                          # 22
+        self.assertEqual(sc.diff_added_lines(diff), {8: ("x.py", 2), 9: ("x.py", 3), 22: ("sp\tace.txt", 1)})
 
 
 class GitleaksProblemTest(unittest.TestCase):
@@ -109,6 +131,10 @@ class GitleaksProblemTest(unittest.TestCase):
     def test_bad_exit_code_or_missing_report_fails(self):
         self.assertIn("退出码 1", sc.gitleaks_problem(1, "", True))
         self.assertIn("没生成报告", sc.gitleaks_problem(0, "", False))
+
+    def test_scanned_bytes(self):
+        self.assertEqual(sc.gitleaks_scanned_bytes("\x1b[90m7:02PM\x1b[0m INF scanned ~80 bytes (80 bytes) in 282ms\n"), 80)
+        self.assertIsNone(sc.gitleaks_scanned_bytes("7:02PM INF no leaks found\n"))
 
 
 @unittest.skipUnless(shutil.which("gitleaks"), "没装 gitleaks")
@@ -178,6 +204,60 @@ class GitleaksRealTest(RepoCase):
         head = self.repo.commit("allow it")
         self.assertEqual(self.run_cmd("pr", base, head)[0], 1)
 
+    def test_no_changes_is_green(self):
+        base = self.repo.commit("base")
+        self.assertEqual(self.run_cmd("pr", base, base)[0], 0)
+        head = self.repo.commit("empty commit")  # 有提交、没改动
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 0, out)
+
+    def test_binary_file_secret_is_red(self):
+        base = self.repo.commit("base")
+        (self.repo.path / "blob.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01" + self.SECRET.encode() + b"\x00\xff")
+        head = self.repo.commit("binary")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=blob.bin", out)
+
+    def test_secret_only_in_removed_lines_is_green(self):
+        """PR 删掉已有的密钥不算它带进来的（删掉的行不红）。"""
+        self.repo.write("conf.py", self.SECRET)
+        base = self.repo.commit("old leak")
+        self.repo.write("conf.py", "token = None\n")
+        head = self.repo.commit("remove it")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 0, out)
+
+    def test_secret_in_changed_file_outside_diff_hunk_is_red(self):
+        """改动文件在 head 的完整内容也扫：PR 只改了别的行，文件里的密钥也报。"""
+        self.repo.write("conf.py", self.SECRET + "".join(f"line{i}\n" for i in range(20)))
+        base = self.repo.commit("old")
+        self.repo.write("conf.py", self.SECRET + "".join(f"line{i}\n" for i in range(19)) + "changed\n")
+        head = self.repo.commit("touch end")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=conf.py,line=1", out)
+
+    def test_pr_scanner_config_cannot_hide_secret(self):
+        """PR 自己加的仓根 .gitleaks.toml（放行全部路径）：pin-configs 换回 base 后照样红。"""
+        base = self.repo.commit("base")
+        self.repo.write(".gitleaks.toml", "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''.*''']\n")
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("try to disable")
+        sc.pin_configs(base)
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=conf.py", out)
+
+    def test_base_gitleaksignore_fingerprint_suppresses(self):
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        base = self.repo.commit("base ignores it")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("known false positive")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 0, out)
+
     def test_invalid_range_is_red_not_silently_green(self):
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
@@ -186,7 +266,7 @@ class GitleaksRealTest(RepoCase):
         self.assertIn("PR 区间不可用", out)
 
     def test_missing_blobs_in_partial_clone_is_red(self):
-        """blob:none 检出、补取失败时 gitleaks 只在日志里打 ERR、退出码 0：要判没扫完。"""
+        """blob:none 检出、本地缺文件内容：不去远端补取，直接判没扫完。"""
         base = self.repo.commit("base")
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
@@ -196,10 +276,10 @@ class GitleaksRealTest(RepoCase):
                        check=True, capture_output=True)
         shutil.rmtree(self.repo.path)  # 远端没了，补取历史文件内容必然失败
         os.chdir(clone)
-        self.assertEqual(sc.verify_range(base, head), 1)  # 提交都在，区间本身没问题
+        self.assertEqual(sc.pr_range(base, head), base)  # 提交都在，区间本身没问题
         rc, out = self.run_cmd("pr", base, head)
         self.assertEqual(rc, 1)
-        self.assertIn("日志里有报错", out)
+        self.assertIn("没扫完", out)
 
 
 # ---------------------------------------------------------------- 2. 新依赖闸：镜像按包名查，认不出的来源判红

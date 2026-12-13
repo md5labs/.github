@@ -5,7 +5,8 @@
 cwd 是被检查仓的检出目录。子命令：
   prep          算改动文件、标 AI 配置 / 扫描器配置改动，写 GITHUB_OUTPUT 和 summary
   pin-configs   PR 上把扫描器配置换回 base 分支的版本（base 没有就删掉），PR 不能自己关检查
-  gitleaks      先验证 base..head 区间可用，再跑 gitleaks；git 出错、stderr 里有 ERR 都算没扫完（红）
+  gitleaks      PR 上扫净改动（merge-base..head 的 diff 新增行 + 改动文件在 head 的完整内容）；推送 / 定时扫整棵树；
+                git 出错、区间取不到、gitleaks 退出码不对、日志有 ERR、没报告都算没扫完（红）
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
   zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
@@ -14,6 +15,7 @@ cwd 是被检查仓的检出目录。子命令：
 
 from __future__ import annotations
 
+import codecs
 import collections
 import concurrent.futures
 import datetime
@@ -22,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -108,25 +111,6 @@ def tree_files(tree: str, cwd=None) -> list[str]:
 def changed_files(base: str, head: str, cwd=None) -> list[str]:
     out = git("diff", "--name-only", "--no-renames", "-z", base, head, cwd=cwd)
     return [f for f in out.decode("utf-8", "replace").split("\0") if f]
-
-
-class RangeError(Exception):
-    pass
-
-
-def verify_range(base: str, head: str, cwd=None) -> int:
-    """PR 区间 base..head 要能被 git 完整列出来，返回提交数（0 = 没有新提交）。
-
-    gitleaks 在 git 出错时（区间无效、历史没取全）退出码照样是 0、报告是空的，所以扫之前先自己验一遍。"""
-    if not base or not head:
-        raise RangeError(f"区间不完整（base={base!r}，head={head!r}）")
-    p = subprocess.run(["git", "rev-list", "--count", f"{base}..{head}"], capture_output=True, text=True, cwd=cwd)
-    if p.returncode != 0:
-        raise RangeError(f"git rev-list {base}..{head} 失败：{' | '.join(p.stderr.strip().splitlines()[-3:])}")
-    try:
-        return int(p.stdout.strip())
-    except ValueError:
-        raise RangeError(f"git rev-list 输出不是提交数：{p.stdout.strip()[:200]!r}") from None
 
 
 # ---------------------------------------------------------------- AI 配置 / 扫描器配置
@@ -217,11 +201,14 @@ def cmd_prep() -> int:
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _LOG_ERR = re.compile(r"(^|\s)(ERR|FTL|FATAL|ERROR)(\s|$)")
+_SCANNED = re.compile(r"scanned ~(\d+) bytes")
+# 和 git 一样：前 8000 字节里有 NUL 就当二进制
+_BINARY_PROBE = 8000
 
 
 def gitleaks_problem(rc: int, stderr: str, report_exists: bool) -> str | None:
     """gitleaks 有没有真扫完。--exit-code 2：0 没发现、2 有发现，其余是出错；
-    git 出错（补取历史失败、区间无效）时它只在 stderr 打 ERR、退出码仍是 0，所以 stderr 也要看。"""
+    出错时它有时只在 stderr 打 ERR、退出码仍是 0，所以 stderr 也要看。"""
     if rc not in (0, 2):
         return f"退出码 {rc}"
     for line in _ANSI.sub("", stderr).splitlines():
@@ -232,61 +219,295 @@ def gitleaks_problem(rc: int, stderr: str, report_exists: bool) -> str | None:
     return None
 
 
-def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | None, int | None]:
-    """返回 (出错原因或 None, PR 区间的提交数)。"""
-    # --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数
-    common = ["--no-banner", "--no-color", "--redact", "--exit-code", "2", "--log-level", "warn", "--ignore-gitleaks-allow",
-              "--report-format", "json", "--report-path", report]
-    commits = None
-    if mode == "pr":
-        try:
-            commits = verify_range(base, head)
-        except RangeError as e:
-            return f"PR 区间不可用：{e}", None
-        if commits == 0:
-            with open(report, "w") as fh:
-                fh.write("[]")
-            return None, 0
-        # --diff-merges=first-parent：合并提交里夹带的改动也扫；--text：PR 自加 .gitattributes「-diff」也照样出文本
-        args = ["gitleaks", "git", *common, f"--log-opts=--diff-merges=first-parent --text {base}..{head}", "."]
-    else:
-        args = ["gitleaks", "dir", *common, "."]
+def gitleaks_scanned_bytes(stderr: str) -> int | None:
+    m = _SCANNED.search(_ANSI.sub("", stderr))
+    return int(m.group(1)) if m else None
+
+
+# --ignore-gitleaks-allow：PR 里自己写的行内 gitleaks:allow 不算数；--log-level info：日志里要有「scanned ~N bytes」
+GITLEAKS_COMMON = ["--no-banner", "--no-color", "--redact", "--exit-code", "2", "--log-level", "info",
+                   "--ignore-gitleaks-allow", "--report-format", "json"]
+
+
+def gitleaks_env() -> dict:
+    # 规则只认显式传的 --config（PR 上是换回 base 版本后的仓根 .gitleaks.toml），环境变量里的配置不算
+    return {k: v for k, v in os.environ.items() if k not in ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")}
+
+
+def run_gitleaks_once(args: list[str], report: str, *, cwd: str, stdin: bytes | None = None,
+                      expect_bytes: int | None = None) -> tuple[str | None, list]:
+    """跑一次 gitleaks，返回 (出错原因或 None, 发现列表)。expect_bytes > 0 时日志里扫描的字节数也要 > 0。"""
     if os.path.exists(report):
         os.unlink(report)
-    p = subprocess.run(args, capture_output=True, text=True)
-    sys.stderr.write(p.stderr)
-    return gitleaks_problem(p.returncode, p.stderr, os.path.exists(report)), commits
+    p = subprocess.run(["gitleaks", *args, *GITLEAKS_COMMON, "--report-path", report], input=stdin if stdin is not None else b"",
+                       capture_output=True, cwd=cwd, env=gitleaks_env())
+    stderr = p.stderr.decode("utf-8", "replace")
+    sys.stderr.write(stderr)
+    problem = gitleaks_problem(p.returncode, stderr, os.path.exists(report))
+    if problem:
+        return problem, []
+    scanned = gitleaks_scanned_bytes(stderr)
+    if expect_bytes:
+        if scanned is None:
+            return "日志里没有扫描字节数（scanned ~N bytes）", []
+        if scanned == 0:
+            return f"输入 {expect_bytes} 字节，gitleaks 却报扫描 0 字节", []
+    try:
+        with open(report) as fh:
+            leaks = json.load(fh) or []
+    except (OSError, ValueError) as e:
+        return f"报告读不了：{e}", []
+    if not isinstance(leaks, list):
+        return "报告格式不对（不是列表）", []
+    if p.returncode == 0 and leaks:
+        return "退出码 0 但报告里有发现", []
+    if p.returncode == 2 and not leaks:
+        return "退出码 2 但报告是空的", []
+    return None, leaks
+
+
+class RangeError(Exception):
+    pass
+
+
+def pr_range(base: str, head: str, cwd=None) -> str:
+    """PR 的 base、head 都要是本地已有的提交，返回它们的 merge-base。取不到抛 RangeError。"""
+    if not base or not head:
+        raise RangeError(f"区间不完整（base={base!r}，head={head!r}）")
+    for name, rev in (("base", base), ("head", head)):
+        p = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"],
+                           capture_output=True, text=True, cwd=cwd)
+        if p.returncode != 0:
+            raise RangeError(f"本地没有 {name} 提交 {rev}")
+    p = subprocess.run(["git", "merge-base", base, head], capture_output=True, text=True, cwd=cwd)
+    if p.returncode != 0 or not p.stdout.strip():
+        raise RangeError(f"git merge-base {base} {head} 失败：{' | '.join(p.stderr.strip().splitlines()[-3:]) or '没有共同祖先'}")
+    return p.stdout.strip()
+
+
+def _unquote_git_path(s: bytes) -> str:
+    """git diff 头里的路径：带特殊字符时是 C 风格引号串。"""
+    if s.startswith(b'"') and s.endswith(b'"') and len(s) >= 2:
+        s = codecs.escape_decode(s[1:-1])[0]
+    return s.decode("utf-8", "replace")
+
+
+_HUNK = re.compile(rb"^@@+ (?:-\d+(?:,(\d+))? )+\+(\d+)(?:,(\d+))? @@")
+
+
+def diff_added_lines(diff: bytes) -> dict[int, tuple[str, int]]:
+    """统一 diff 的第几行（从 1 数，和 gitleaks stdin 的 StartLine 一致）→ (head 里的文件, 行号)，只收新增的「+」行。"""
+    out: dict[int, tuple[str, int]] = {}
+    path = None
+    new_left = old_left = 0
+    new_no = 0
+    for i, line in enumerate(diff.split(b"\n"), 1):
+        if new_left > 0 or old_left > 0:
+            tag = line[:1]
+            if tag == b"+":
+                if path is not None:
+                    out[i] = (path, new_no)
+                new_no += 1
+                new_left -= 1
+            elif tag == b"-":
+                old_left -= 1
+            elif tag == b"\\":
+                pass
+            else:  # 上下文行（空格开头；--text 下空行可能连空格都没有）
+                new_no += 1
+                new_left -= 1
+                old_left -= 1
+            continue
+        if line.startswith(b"diff --git "):
+            path = None
+        elif line.startswith(b"+++ "):
+            target = line[4:].rstrip(b"\r")
+            path = None if target == b"/dev/null" else _unquote_git_path(target)
+            if path is not None and path.startswith("b/"):
+                path = path[2:]
+        elif line.startswith(b"@@"):
+            m = _HUNK.match(line)
+            if m:
+                # 合并区间才有多个「-」段，这里只处理普通两方 diff
+                old_m = re.match(rb"^@@ -\d+(?:,(\d+))? ", line)
+                old_left = int(old_m.group(1)) if old_m and old_m.group(1) is not None else 1
+                new_no = int(m.group(2))
+                new_left = int(m.group(3)) if m.group(3) is not None else 1
+                if new_left == 0:  # 「+c,0」时 c 是插入点前一行
+                    new_no += 1
+    return out
+
+
+def head_files(mb: str, head: str, cwd=None) -> list[tuple[str, bytes]]:
+    """PR 新增或改动的文件（不含删掉的、子模块）在 head 的完整内容。"""
+    names = [f for f in git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", mb, head, cwd=cwd)
+             .decode("utf-8", "surrogateescape").split("\0") if f]
+    if not names:
+        return []
+    entries = []
+    for chunk in (names[i:i + 500] for i in range(0, len(names), 500)):
+        for rec in git("ls-tree", "-z", "--full-tree", head, "--", *chunk, cwd=cwd).split(b"\0"):
+            if not rec:
+                continue
+            meta, path = rec.split(b"\t", 1)
+            mode, typ, oid = meta.split(b" ")
+            if typ == b"blob":
+                entries.append((path.decode("utf-8", "surrogateescape"), oid.decode()))
+    if not entries:
+        return []
+    p = subprocess.run(["git", "cat-file", "--batch"], input="".join(oid + "\n" for _, oid in entries).encode(),
+                       capture_output=True, cwd=cwd)
+    if p.returncode != 0:
+        raise RangeError(f"git cat-file 读 head 的文件失败：{p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+    out, buf, pos = [], p.stdout, 0
+    for path, oid in entries:
+        nl = buf.index(b"\n", pos)
+        header = buf[pos:nl].split(b" ")
+        if len(header) != 3 or header[1] != b"blob":
+            raise RangeError(f"git cat-file 读 {path} 失败：{buf[pos:nl][:200]!r}")
+        size = int(header[2])
+        out.append((path, buf[nl + 1:nl + 1 + size]))
+        pos = nl + 1 + size + 1
+    return out
+
+
+def load_ignore(path: str) -> set[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return {s.strip() for s in fh if s.strip() and not s.strip().startswith("#")}
+    except FileNotFoundError:
+        return set()
+
+
+def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
+    """PR 模式：扫净改动（merge-base..head 的 diff 新增行）+ 新增 / 改动文件在 head 的完整内容。
+
+    不扫中间提交（加了又删的密钥由每周 trufflehog 全历史扫描兜底）。返回 (出错原因或 None, 统计)，发现写进 report。"""
+    stats = {"files": 0, "diff_bytes": 0, "file_bytes": 0, "binary": 0}
+    # git 只读本地对象：缺对象时直接报错，不去远端补取、不等输入用户名
+    os.environ["GIT_NO_LAZY_FETCH"] = "1"
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    repo = os.getcwd()
+    try:
+        mb = pr_range(base, head)
+        diff = git("-c", "core.quotePath=false", "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames",
+                   "--no-color", "--src-prefix=a/", "--dst-prefix=b/", mb, head)
+        files = head_files(mb, head)
+    except RangeError as e:
+        return f"PR 区间不可用：{e}", stats
+    except subprocess.CalledProcessError as e:
+        msg = (e.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return f"PR 区间不可用：git {' '.join(map(str, e.cmd[1:4]))} 失败：{' | '.join(msg[-3:])}", stats
+    stats.update(files=len(files), diff_bytes=len(diff), file_bytes=sum(len(c) for _, c in files), merge_base=mb)
+    found: dict[tuple, dict] = {}
+
+    def add(leak: dict, path: str, line: int) -> None:
+        leak = dict(leak, File=path, StartLine=line, Fingerprint=f"{path}:{leak.get('RuleID', '')}:{line}")
+        found.setdefault((path, line, leak.get("RuleID", "")), leak)
+
+    if not diff and not files:
+        with open(report, "w") as fh:
+            fh.write("[]")
+        return None, stats
+    config = os.path.join(repo, ".gitleaks.toml")
+    with tempfile.TemporaryDirectory(prefix="gitleaks-pr-") as tmp:
+        # 配置只认仓根的（PR 上已换回 base 的版本）；临时目录里没有 .gitleaksignore，忽略规则由下面统一按指纹过滤
+        cfg = ["--config", config] if os.path.isfile(config) else []
+        noignore = os.path.join(tmp, "noignore")
+        os.makedirs(noignore)
+        ign = ["--gitleaks-ignore-path", noignore]
+        part = os.path.join(tmp, "part.json")
+        # 1) 净改动：只认 diff 里新增的行（删掉的、上下文行里的不算这个 PR 带进来的）
+        problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=diff, expect_bytes=len(diff))
+        if problem:
+            return f"扫 diff：{problem}", stats
+        added = diff_added_lines(diff)
+        for l in leaks:
+            hit = added.get(int(l.get("StartLine") or 0))
+            if hit:
+                add(l, *hit)
+        # 2) 新增 / 改动文件在 head 的完整内容（拷进临时目录扫，不受 .gitattributes 影响）。
+        #    拷贝里不放仓根的 .gitleaks.toml / .gitleaksignore（gitleaks dir 会读扫描根目录里的这两个文件，PR 不能借此改规则），
+        #    它们和二进制文件（gitleaks dir 按文件类型会跳过）一起逐个走 stdin 扫。
+        if files:
+            root = os.path.join(tmp, "h")
+            os.makedirs(root)
+            text_bytes = 0
+            one_by_one = []
+            for path, content in files:
+                if path in (".gitleaks.toml", ".gitleaksignore") or b"\0" in content[:_BINARY_PROBE]:
+                    one_by_one.append((path, content))
+                    continue
+                dest = os.path.normpath(os.path.join(root, path))
+                if not dest.startswith(root + os.sep):
+                    return f"文件路径不对：{path!r}", stats
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as fh:
+                    fh.write(content)
+                text_bytes += len(content)
+            if text_bytes or len(one_by_one) < len(files):
+                problem, leaks = run_gitleaks_once(["dir", *cfg, *ign, "."], part, cwd=root, expect_bytes=text_bytes)
+                if problem:
+                    return f"扫改动文件：{problem}", stats
+                for l in leaks:
+                    add(l, str(l.get("File", "")).removeprefix("./"), int(l.get("StartLine") or 0))
+            stats["binary"] = sum(1 for p, c in one_by_one if b"\0" in c[:_BINARY_PROBE])
+            for path, content in one_by_one:
+                problem, leaks = run_gitleaks_once(["stdin", *cfg, *ign], part, cwd=tmp, stdin=content, expect_bytes=len(content))
+                if problem:
+                    return f"扫文件 {path}：{problem}", stats
+                for l in leaks:
+                    add(l, path, int(l.get("StartLine") or 0))
+    ignore = load_ignore(os.path.join(repo, ".gitleaksignore"))
+    leaks = [l for l in found.values() if l["Fingerprint"] not in ignore]
+    with open(report, "w") as fh:
+        json.dump(leaks, fh, ensure_ascii=False, indent=1)
+    return None, stats
+
+
+def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | None, dict]:
+    """返回 (出错原因或 None, 统计)。PR 上扫净改动，推送和定时扫当前整棵树。"""
+    if mode == "pr":
+        return scan_pr(base, head, report)
+    problem, _ = run_gitleaks_once(["dir", "."], report, cwd=os.getcwd())
+    return problem, {}
 
 
 def cmd_gitleaks() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
     report = os.path.join(reports_dir(), "gitleaks.json")
-    problem, commits = run_gitleaks(mode, base, head, report)
+    problem, stats = run_gitleaks(mode, base, head, report)
     if problem:
         annotate("error", f"gitleaks 没扫完：{problem}", title="gitleaks")
         write_summary(["## gitleaks", "", f"**没扫完：{problem}**", ""])
         return 1
     with open(report) as fh:
         leaks = json.load(fh) or []
-    scope = "这个 PR 新增的提交" if mode == "pr" else "当前整棵树"
-    if commits == 0:
-        scope += "（区间里没有新提交）"
+    if mode == "pr":
+        scope = (f"这个 PR 的净改动（merge-base..head 的 diff 新增行 {stats['diff_bytes']} 字节，"
+                 f"加上新增 / 改动的 {stats['files']} 个文件在 head 的完整内容 {stats['file_bytes']} 字节，其中二进制 {stats['binary']} 个；"
+                 "不扫中间提交）")
+        if not stats["diff_bytes"] and not stats["files"]:
+            scope = "这个 PR 的净改动（没有改动）"
+        print(f"gitleaks PR 扫描：diff {stats['diff_bytes']} 字节，文件 {stats['files']} 个 / {stats['file_bytes']} 字节")
+    else:
+        scope = "当前整棵树"
     lines = ["## gitleaks", "", f"范围：{scope}。发现 **{len(leaks)}** 处疑似密钥。", ""]
     if leaks:
         by_rule = collections.Counter(l.get("RuleID", "?") for l in leaks)
         lines += ["| 规则 | 数量 |", "|---|---|"] + [f"| {md_code(r)} | {n} |" for r, n in by_rule.most_common()] + [""]
         # PR 上的发现是这个 PR 自己带进来的，照常写位置；已有的问题按 summary-detail 决定写不写
         if detail or mode == "pr":
-            lines += ["| 文件 | 行 | 规则 | 提交 |", "|---|---|---|---|"]
+            lines += ["| 文件 | 行 | 规则 |", "|---|---|---|"]
             for l in leaks[:300]:
-                lines.append(f"| {md_code(l.get('File', ''))} | {l.get('StartLine', '')} | {md_code(l.get('RuleID', ''))} | {str(l.get('Commit', ''))[:10]} |")
+                lines.append(f"| {md_code(l.get('File', ''))} | {l.get('StartLine', '')} | {md_code(l.get('RuleID', ''))} |")
             if len(leaks) > 300:
-                lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} | |")
+                lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} |")
             for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
                 annotate("error", f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
-        lines.append("确认是误报的，把 report 里的 Fingerprint 加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支）；"
+        lines.append("确认是误报的，把 report 里的 Fingerprint（`文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(lines)
     return 1 if leaks else 0

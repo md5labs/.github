@@ -7,9 +7,12 @@
 #             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）、registry 配置（.npmrc、.yarnrc、
 #             .yarnrc.yml、pnpm-workspace.yaml、pip.conf、uv.toml）时，在 summary 顶部和 annotation 里标出来，只提醒、不红。
 #   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
-#   gitleaks  PR 上只扫 base..head 新增的提交（先用 git rev-list 验证区间可用；合并提交按第一个父提交出改动、强制按文本出 diff、
-#             不认行内 gitleaks:allow）；推送和定时扫当前整棵树。有发现就红
-#             （误报用仓根 .gitleaksignore 按指纹忽略）；退出码不对、日志里有 ERR、没出报告都算没扫完，也红。
+#   gitleaks  PR 上扫「净改动」：git diff --text merge-base..head 的新增行（喂给 gitleaks stdin），再加上新增 / 改动的文件
+#             在 head 的完整内容（拷到临时目录扫，二进制文件逐个走 stdin），都不认行内 gitleaks:allow、不受 .gitattributes 影响；
+#             base / head 本地取不到算红，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫照红。
+#             不扫中间提交：PR 里加了又删的密钥不在净改动里，由每周的 trufflehog 全历史扫描兜底（只认有效密钥）。
+#             推送和定时扫当前整棵树。有发现就红（误报把报告里的指纹「文件:规则:行」加进仓根 .gitleaksignore）；
+#             退出码不对、日志里有 ERR、没出报告、有输入却报扫描 0 字节都算没扫完，也红。
 #   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
@@ -146,11 +149,13 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 20
     steps:
-      # 完整检出（不用 blob:none）：PR 区间里每个提交的内容都在本地，gitleaks 不靠按需补取（补取失败时它照样退出 0）。
-      # 推送和定时只扫当前整棵树，浅检出就够。
+      # 完整检出（不用 blob:none）：PR 上 base、head 和它们的 merge-base 的内容都在本地，扫描时不向远端补取。
+      # 检出到单独的子目录：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓（partial clone），
+      # 在那上面再检出照样缺文件内容。推送和定时只扫当前整棵树，浅检出就够。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prep.outputs.head }}
+          path: gitleaks-src
           fetch-depth: ${{ needs.prep.outputs.mode == 'pr' && '0' || '1' }}
           persist-credentials: false
 
@@ -177,6 +182,7 @@ jobs:
 
       - name: PR 上把扫描器配置换回 base 的版本（PR 不能自己关检查）
         if: needs.prep.outputs.mode == 'pr'
+        working-directory: gitleaks-src
         env:
           BASE: ${{ needs.prep.outputs.base }}
         run: python3 -I "$SECURITY_TOOL" pin-configs
@@ -194,6 +200,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: 扫密钥
+        working-directory: gitleaks-src
         env:
           MODE: ${{ needs.prep.outputs.mode }}
           BASE: ${{ needs.prep.outputs.base }}
