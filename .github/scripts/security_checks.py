@@ -401,6 +401,8 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
     stats.update(files=len(files), diff_bytes=len(diff), file_bytes=sum(len(c) for _, c in files), merge_base=mb)
     found: dict[tuple, dict] = {}
 
+    added_at: set[tuple[str, int]] = set()  # PR 新增的行（diff 里的「+」行），填好之后才调 add
+
     def add(leak: dict, path: str, line: int) -> None:
         leak = dict(leak, File=path, StartLine=line, Fingerprint=f"{path}:{leak.get('RuleID', '')}:{line}")
         found.setdefault((path, line, leak.get("RuleID", "")), leak)
@@ -422,6 +424,7 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
         if problem:
             return f"扫 diff：{problem}", stats
         added = diff_added_lines(diff)
+        added_at.update(added.values())
         for l in leaks:
             hit = added.get(int(l.get("StartLine") or 0))
             if hit:
@@ -458,8 +461,11 @@ def scan_pr(base: str, head: str, report: str) -> tuple[str | None, dict]:
                     return f"扫文件 {path}：{problem}", stats
                 for l in leaks:
                     add(l, path, int(l.get("StartLine") or 0))
+    # .gitleaksignore 只放行不是这个 PR 新增的行（改动文件里原有的误报）；PR 新增行上的发现一律不按指纹放行，
+    # 不然 PR 在已被忽略的那一行换一个新密钥也能过
     ignore = load_ignore(os.path.join(repo, ".gitleaksignore"))
-    leaks = [l for l in found.values() if l["Fingerprint"] not in ignore]
+    leaks = [l for l in found.values()
+             if (l["File"], l["StartLine"]) in added_at or l["Fingerprint"] not in ignore]
     with open(report, "w") as fh:
         json.dump(leaks, fh, ensure_ascii=False, indent=1)
     return None, stats
@@ -507,7 +513,7 @@ def cmd_gitleaks() -> int:
             for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
                 annotate("error", f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
-        lines.append("确认是误报的，把 report 里的 Fingerprint（`文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支）；"
+        lines.append("确认是误报的，把 report 里的 Fingerprint（`文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(lines)
     return 1 if leaks else 0

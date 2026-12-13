@@ -250,13 +250,26 @@ class GitleaksRealTest(RepoCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("file=conf.py", out)
 
-    def test_base_gitleaksignore_fingerprint_suppresses(self):
+    def test_base_gitleaksignore_suppresses_unchanged_line(self):
+        """改动文件里原有、已在 base 的 .gitleaksignore 里放行的误报：PR 只改了别的行，照样放行。"""
         self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET + "a = 1\n")
         base = self.repo.commit("base ignores it")
-        self.repo.write("conf.py", self.SECRET)
-        head = self.repo.commit("known false positive")
+        self.repo.write("conf.py", self.SECRET + "a = 2\n")
+        head = self.repo.commit("touch other line")
         rc, out = self.run_cmd("pr", base, head)
         self.assertEqual(rc, 0, out)
+
+    def test_gitleaksignore_does_not_cover_pr_added_line(self):
+        """PR 在已被忽略的同一行（同文件、同规则、同行号）换一个新密钥：新增行不按指纹放行，红。"""
+        self.repo.write(".gitleaksignore", "conf.py:github-pat:1\n")
+        self.repo.write("conf.py", self.SECRET + "a = 1\n")
+        base = self.repo.commit("base ignores it")
+        self.repo.write("conf.py", 'github = "ghp_' + "Zz9yX8wV7uT6sR5qP4oN3mL2kJ1iH0gF9eD8" + '"\n' + "a = 1\n")
+        head = self.repo.commit("swap in a new secret on the ignored line")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=conf.py,line=1", out)
 
     def test_invalid_range_is_red_not_silently_green(self):
         self.repo.write("conf.py", self.SECRET)
