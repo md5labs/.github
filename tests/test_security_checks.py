@@ -233,13 +233,33 @@ class PythonSourceTest(unittest.TestCase):
     def test_requirements_foreign_index_marks_whole_file(self):
         for opt in ("--index-url https://pypi.evil.example/simple", "-i https://pypi.evil.example/simple",
                     "--extra-index-url=https://pypi.evil.example/simple", "-f https://evil.example/wheels/",
-                    "--find-links https://evil.example/wheels/"):
-            got = {name: src.split(":")[0] for _, name, src in sc.requirements(f"{opt}\nrequests==2.0\nflask\n")}
+                    "--find-links https://evil.example/wheels/", "-ihttps://pypi.evil.example/simple",
+                    "--index https://pypi.evil.example/simple", "--extra-index https://pypi.evil.example/simple",
+                    "--index-url \\\n  https://pypi.evil.example/simple", "-r base.txt", "-c constraints.txt",
+                    "--requirement=base.txt", "--trusted-host evil.example", "-e git+https://evil.example/x.git#egg=x",
+                    "--whatever"):
+            entries = list(sc.requirements(f"{opt}\nrequests==2.0\nflask\n"))
+            got = {name: src.split(":")[0] for _, name, src in entries if not name.startswith("<")}
             self.assertEqual(got, {"requests": "unknown", "flask": "unknown"}, opt)
+            self.assertTrue(any(name.startswith("<") for _, name, _ in entries), opt)
 
-    def test_requirements_mirror_index_still_checked(self):
-        got = {name: src for _, name, src in sc.requirements("-i https://pypi.tuna.tsinghua.edu.cn/simple/\nrequests==2.0\n")}
-        self.assertEqual(got, {"requests": sc.CHECK})
+    def test_requirements_only_include_line_is_still_red(self):
+        entries = list(sc.requirements("-r other.txt\n"))
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0][2].startswith("unknown:"))
+
+    def test_requirements_whitelisted_options_still_checked(self):
+        text = "\n".join([
+            "-i https://pypi.tuna.tsinghua.edu.cn/simple/", "--require-hashes", "--prefer-binary", "--only-binary=:all:",
+            "-e .", "-e ./libs/mine", "./libs/other", "# comment -r evil.txt",
+            "requests==2.0 \\", "    --hash=sha256:aaaa \\", "    --hash=sha256:bbbb", "flask>=2 ; python_version >= '3.8'  # web",
+        ])
+        got = {name: src for _, name, src in sc.requirements(text)}
+        self.assertEqual(got, {"requests": sc.CHECK, "flask": sc.CHECK})
+
+    def test_requirements_direct_url_line_is_unverifiable(self):
+        got = [(n, s.split(":")[0]) for _, n, s in sc.requirements("https://evil.example/x-1.0-py3-none-any.whl\n")]
+        self.assertEqual([s for _, s in got], ["unknown"])
 
     def test_go_is_skipped_by_design(self):
         (_, _, src), = sc.go_mod("module m\nrequire example.com/x v1.0.0\n")
@@ -281,7 +301,49 @@ snapshots:
 """
 
 
+LOBSTAFF_PNPM = Path("/home/debian/data/claude/lobstaff_app/pnpm-lock.yaml")
+
+
 class PnpmLockTest(unittest.TestCase):
+    def parse(self, text, ov=None):
+        return list(sc.pnpm_lock(text, ov))
+
+    def test_duplicate_key_is_red(self):
+        dup = PNPM.replace("  c@3.0.0:", "  a@1.0.0:\n    resolution: {integrity: sha512-zzz}\n\n  c@3.0.0:")
+        with self.assertRaisesRegex(ValueError, "重复键"):
+            self.parse(dup)
+
+    def test_unknown_version_or_structure_is_red(self):
+        with self.assertRaisesRegex(ValueError, "lockfileVersion"):
+            self.parse(PNPM.replace("'9.0'", "'5.4'"))
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            self.parse(PNPM.replace("resolution: {integrity: sha512-aaa}", "resolution: sha512-aaa"))
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            self.parse(PNPM.replace("resolution: {integrity: sha512-aaa}", "resolution: {integrity: sha512-aaa, registry: https://evil.example/}"))
+        with self.assertRaises(Exception):
+            self.parse(PNPM + "  broken: [\n")
+
+    def test_multi_document_lock(self):
+        two = PNPM + "---\nlockfileVersion: '9.0'\npackages:\n  z@1.0.0:\n    resolution: {integrity: sha512-z}\n"
+        self.assertIn("z", [n for _, n, _ in self.parse(two)])
+
+    def test_without_pyyaml_fails_closed(self):
+        with mock.patch.dict(sys.modules, {"yaml": None}):
+            with self.assertRaisesRegex(RuntimeError, "PyYAML"):
+                self.parse(PNPM)
+
+    def test_foreign_npmrc_makes_integrity_only_unverifiable(self):
+        ov = sc.parse_registry_config(".npmrc", "registry=https://npm.evil.example/\n")
+        got = {name: src.split(":")[0] for _, name, src in self.parse(PNPM, ov)}
+        self.assertEqual(got["a"], "unknown")
+        self.assertEqual(got["@s/b"], "check")  # 自己记了白名单镜像的 tarball，不受配置影响
+
+    @unittest.skipUnless(LOBSTAFF_PNPM.exists(), "本机没有 lobstaff-app 的 pnpm 锁文件")
+    def test_real_lobstaff_lock_all_checked(self):
+        entries = self.parse(LOBSTAFF_PNPM.read_text())
+        self.assertGreater(len(entries), 1000)
+        self.assertEqual([e for e in entries if e[2] != sc.CHECK], [])
+
     def test_resolution_decides_source(self):
         got = {name: src.split(":")[0] for _, name, src in sc.pnpm_lock(PNPM)}
         self.assertEqual(got, {"a": "check", "@s/b": "check", "c": "unknown", "d": "unknown", "e": "unknown"})
@@ -290,6 +352,48 @@ class PnpmLockTest(unittest.TestCase):
         names = [name for _, name, _ in sc.pnpm_lock(PNPM)]
         self.assertNotIn("@types/react", [n.strip(" '") for n in names])
         self.assertEqual(len(names), 5)
+
+
+class RegistryConfigTest(unittest.TestCase):
+    def test_npmrc(self):
+        ov = sc.parse_registry_config("web/.npmrc", "registry=https://registry.npmmirror.com\n@corp:registry=https://npm.corp.example/\n")
+        self.assertEqual(ov["npm_all"], [])
+        self.assertEqual(sc.npm_config_source("left-pad", ov), sc.CHECK)
+        self.assertTrue(sc.npm_config_source("@corp/x", ov).startswith("unknown:"))
+        ov = sc.parse_registry_config(".npmrc", "registry = https://npm.evil.example/\n")
+        self.assertTrue(sc.npm_config_source("left-pad", ov).startswith("unknown:"))
+
+    def test_npm_lock_without_resolved_follows_config(self):
+        text = npm_lockfile({"node_modules/a": {"version": "1.0.0"}})
+        self.assertEqual([s for *_, s in sc.npm_lock(text)], [sc.CHECK])
+        ov = sc.parse_registry_config(".npmrc", "registry=https://npm.evil.example/\n")
+        self.assertTrue(next(sc.npm_lock(text, ov))[2].startswith("unknown:"))
+
+    def test_yarnrc_variants(self):
+        ov = sc.parse_registry_config(".yarnrc", 'registry "https://npm.evil.example/"\n')
+        self.assertTrue(ov["npm_all"])
+        ov = sc.parse_registry_config(".yarnrc.yml", "npmRegistryServer: https://registry.npmjs.org\nnpmScopes:\n  corp:\n    npmRegistryServer: https://npm.corp.example\n")
+        self.assertEqual(ov["npm_all"], [])
+        self.assertIn("@corp", ov["npm_scopes"])
+        ov = sc.parse_registry_config("pnpm-workspace.yaml", "packages: ['a']\n")
+        self.assertEqual(ov, {"npm_all": [], "npm_scopes": {}, "pypi": []})
+
+    def test_python_configs(self):
+        self.assertEqual(sc.parse_registry_config("pip.conf", "[global]\nindex-url = https://pypi.tuna.tsinghua.edu.cn/simple\n")["pypi"], [])
+        self.assertTrue(sc.parse_registry_config("pip.conf", "[global]\nextra-index-url = https://pypi.evil.example/simple\n")["pypi"])
+        self.assertTrue(sc.parse_registry_config("uv.toml", "[[index]]\nurl = 'https://pypi.evil.example/simple'\n")["pypi"])
+        ov = sc.parse_registry_config("uv.toml", "index-url = 'https://pypi.evil.example/simple'\n")
+        self.assertEqual([s.split(":")[0] for *_, s in sc.requirements("requests\n", ov)], ["unknown"])
+
+    def test_broken_config_raises(self):
+        with self.assertRaises(Exception):
+            sc.parse_registry_config("pip.conf", "[global]\nindex-url = a\nindex-url = b\n")
+        with self.assertRaises(Exception):
+            sc.parse_registry_config(".yarnrc.yml", "a: 1\na: 2\n")
+
+    def test_registry_configs_are_flagged(self):
+        for p in (".npmrc", "web/.yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml", "pip.conf", "uv.toml"):
+            self.assertTrue(sc.is_ai_config(p), p)
 
 
 class ChangedDepsTest(unittest.TestCase):
@@ -379,6 +483,17 @@ class DepsCommandTest(RepoCase):
         self.assertEqual(rc, 1)
         self.assertIn("无法核实", out)
         self.assertIn("来源变了", summary)
+
+    def test_added_foreign_npmrc_turns_unresolved_entries_red(self):
+        self.repo.write("web/package-lock.json", npm_lockfile({"node_modules/a": {"version": "1.0.0"}}))
+        base = self.repo.commit("base")
+        self.repo.write("web/.npmrc", "registry=https://npm.evil.example/\n")
+        head = self.repo.commit("head")
+        env = {"MODE": "push", "BASE": base, "HEAD_SHA": head, "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sc, "first_published", lambda *a: self.fail("不该查")), redirect_stdout(out):
+            self.assertEqual(sc.cmd_deps(), 1)
+        self.assertIn("registry 被配置改到", out.getvalue())
 
     def test_existing_package_same_source_passes(self):
         rc, _, summary = self.run_deps({"node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"}})
@@ -490,6 +605,23 @@ class AnnotationTest(unittest.TestCase):
 
 
 class PrepCommandTest(RepoCase):
+    def run_prep(self, files):
+        base = self.repo.commit("base")
+        for p, t in files.items():
+            self.repo.write(p, t)
+        head = self.repo.commit("head")
+        env = {"MODE": "pr", "BASE": base, "HEAD_SHA": head, "GITHUB_OUTPUT": str(self.tmp / "o"),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.cmd_prep(), 0)
+        return (self.tmp / "o").read_text()
+
+    def test_registry_config_change_runs_deps_gate(self):
+        self.assertIn("lock_changed=true", self.run_prep({"web/.npmrc": "registry=https://npm.evil.example/\n"}))
+
+    def test_plain_change_does_not_run_deps_gate(self):
+        self.assertIn("lock_changed=false", self.run_prep({"src/app.py": "x\n"}))
+
     def test_filename_with_newline_gives_one_warning_line(self):
         base = self.repo.commit("base")
         self.repo.write(".claude/x\n::error::forged", "x")

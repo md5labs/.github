@@ -144,7 +144,8 @@ def is_ai_config(path: str) -> bool:
     dirs, name = parts[:-1], parts[-1]
     return (name in (".mcp.json", "AGENTS.md", "CLAUDE.md")
             or any(d in (".claude", ".agents", ".githooks", "hooks") for d in dirs)
-            or is_scanner_config(path))
+            or is_scanner_config(path)
+            or name in REGISTRY_CONFIG_NAMES)
 
 
 def pin_configs(base: str, root: str = ".") -> list[tuple[str, str]]:
@@ -193,16 +194,18 @@ def cmd_prep() -> int:
     files = changed_files(base, head) if mode != "full" else []
     ai = [f for f in files if is_ai_config(f)]
     github_changed = any(f.startswith(".github/") for f in files)
-    lock_changed = any(lock_re.search(f) and "/node_modules/" not in "/" + f for f in files)
+    # registry 配置改了也算：锁文件没动、只把源改到别处的 PR 也要过新依赖闸
+    lock_changed = any((lock_re.search(f) or f.rsplit("/", 1)[-1] in REGISTRY_CONFIG_NAMES) and "/node_modules/" not in "/" + f
+                       for f in files)
     write_output(github_changed=str(github_changed).lower(), lock_changed=str(lock_changed).lower())
     scope = {"pr": "这个 PR（merge-base..head）", "push": "这次推送", "full": "全量（定时 / 手动）"}[mode]
     lines = []
     if ai:
-        lines += ["> [!WARNING]", f"> **这次改动碰了 AI 配置 / 钩子 / 扫描器配置文件（{len(ai)} 个），合并前请人看一眼：**", ">"]
+        lines += ["> [!WARNING]", f"> **这次改动碰了 AI 配置 / 钩子 / 扫描器配置 / registry 配置文件（{len(ai)} 个），合并前请人看一眼：**", ">"]
         lines += [f"> - {md_code(f)}" for f in ai]
         lines.append("")
         for f in ai:
-            annotate("warning", f"改了 AI 配置 / 钩子 / 扫描器配置文件 {f}，合并前请人看一眼", file=f, title="AI 配置改动")
+            annotate("warning", f"改了 AI 配置 / 钩子 / 扫描器配置 / registry 配置文件 {f}，合并前请人看一眼", file=f, title="AI 配置改动")
     lines += ["## 安全检查", "", f"- 范围：{scope}", f"- 改动文件：{len(files)} 个"
               + ("" if mode != "full" else "（全量模式不算改动）"),
               f"- 改了 .github/：{'是' if github_changed else '否'}；改了锁文件：{'是' if lock_changed else '否'}", ""]
@@ -536,6 +539,128 @@ PYPI_MIRRORS = frozenset({
     "https://mirror.sjtu.edu.cn/pypi/web/simple",
 })
 
+# ---------------------------------------------------------------- 新依赖闸：registry 配置文件
+
+# 能把 npm / PyPI 的源改到别处的配置。锁文件里没写来源的条目（package-lock 没有 resolved、pnpm 只记 integrity、
+# requirements 里的包）实际从这些配置指的源装，配置指到白名单以外时这些条目就核实不了。PR 改了它们也进提醒名单。
+NPM_REGISTRY_CONFIG_NAMES = frozenset({".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml"})
+PYPI_REGISTRY_CONFIG_NAMES = frozenset({"pip.conf", "pip.ini", "uv.toml"})
+REGISTRY_CONFIG_NAMES = NPM_REGISTRY_CONFIG_NAMES | PYPI_REGISTRY_CONFIG_NAMES
+
+
+def npm_registry_ok(url: str) -> bool:
+    url = url.strip().strip("'\"")
+    return (url if url.endswith("/") else url + "/") in NPM_MIRRORS
+
+
+def _walk(obj, path=()):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk(v, path + (str(k),))
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk(v, path)
+    else:
+        yield path, obj
+
+
+def parse_registry_config(path: str, text: str) -> dict:
+    """返回这个文件里指到白名单以外的源：{"npm_all": [...], "npm_scopes": {"@scope": url}, "pypi": [...]}。解析不了抛错（判红）。"""
+    name = path.rsplit("/", 1)[-1]
+    ov = {"npm_all": [], "npm_scopes": {}, "pypi": []}
+    if name == ".npmrc":
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")) or "=" not in line:
+                continue
+            key, val = (x.strip() for x in line.split("=", 1))
+            if key == "registry" and not npm_registry_ok(val):
+                ov["npm_all"].append(val)
+            elif (m := re.match(r"^(@[^:]+):registry$", key)) and not npm_registry_ok(val):
+                ov["npm_scopes"][m.group(1).lower()] = val
+    elif name == ".yarnrc":
+        import shlex
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = shlex.split(line)
+            if len(parts) < 2:
+                continue
+            key, val = parts[0], parts[1]
+            if key == "registry" and not npm_registry_ok(val):
+                ov["npm_all"].append(val)
+            elif (m := re.match(r"^(@[^:]+):registry$", key)) and not npm_registry_ok(val):
+                ov["npm_scopes"][m.group(1).lower()] = val
+    elif name in (".yarnrc.yml", "pnpm-workspace.yaml"):
+        for doc in yaml_load_all_strict(text):
+            for keys, val in _walk(doc):
+                if not keys or "registr" not in keys[-1].lower():
+                    continue
+                if isinstance(val, str) and npm_registry_ok(val):
+                    continue
+                if "npmScopes" in keys and keys.index("npmScopes") + 1 < len(keys):
+                    ov["npm_scopes"]["@" + keys[keys.index("npmScopes") + 1].lstrip("@").lower()] = str(val)
+                else:
+                    ov["npm_all"].append(str(val))
+    elif name in ("pip.conf", "pip.ini"):
+        import configparser
+        cp = configparser.ConfigParser(strict=True, interpolation=None)
+        cp.read_string(text)
+        for section in cp.sections():
+            for key, val in cp.items(section):
+                if key.replace("_", "-") in ("index-url", "extra-index-url", "find-links", "index"):
+                    ov["pypi"] += [u for u in val.split() if u.rstrip("/") not in PYPI_MIRRORS]
+    elif name in ("uv.toml", "pyproject.toml"):
+        doc = tomllib.loads(text)
+        if name == "pyproject.toml":
+            doc = (doc.get("tool") or {}).get("uv") or {}
+        for keys, val in _walk(doc):
+            if not keys:
+                continue
+            if keys[-1] in ("index-url", "extra-index-url", "find-links") or (keys[-1] == "url" and "index" in keys[:-1]):
+                if str(val).rstrip("/") not in PYPI_MIRRORS:
+                    ov["pypi"].append(str(val))
+    return ov
+
+
+def registry_overrides(tree: str) -> dict:
+    """树里所有 registry 配置合起来（任何目录都算，宁可多判）。"""
+    total = {"npm_all": [], "npm_scopes": {}, "pypi": []}
+    for path in tree_files(tree):
+        base = path.rsplit("/", 1)[-1]
+        if base not in REGISTRY_CONFIG_NAMES and base != "pyproject.toml":
+            continue
+        if "/node_modules/" in "/" + path:
+            continue
+        text = git("show", f"{tree}:{path}").decode("utf-8")
+        try:
+            ov = parse_registry_config(path, text)
+        except Exception as e:
+            raise RuntimeError(f"解析 registry 配置 {path} 失败：{e}") from None
+        total["npm_all"] += [f"{u}（{path}）" for u in ov["npm_all"]]
+        total["npm_scopes"].update({k: f"{v}（{path}）" for k, v in ov["npm_scopes"].items()})
+        total["pypi"] += [f"{u}（{path}）" for u in ov["pypi"]]
+    return total
+
+
+def npm_config_source(name: str, ov: dict | None) -> str:
+    """锁文件没记来源的 npm 包：看配置把它的 registry 指到了哪。"""
+    if ov:
+        scope = name.split("/", 1)[0].lower() if name.startswith("@") else None
+        if scope and scope in ov["npm_scopes"]:
+            return f"unknown:registry 被配置改到 {ov['npm_scopes'][scope]}"
+        if ov["npm_all"]:
+            return "unknown:registry 被配置改到 " + "、".join(ov["npm_all"])[:300]
+    return CHECK
+
+
+def pypi_config_source(ov: dict | None) -> str:
+    if ov and ov["pypi"]:
+        return "unknown:PyPI 源被配置改到 " + "、".join(ov["pypi"])[:300]
+    return CHECK
+
+
 # 每条解析结果是 (生态, 包名, 来源)。来源：
 #   "check"            按包名去 npm / PyPI 查首次发布时间
 #   "skip:<原因>"      设计上不查（Go 模块）
@@ -570,22 +695,22 @@ def npm_tarball_ok(name: str, version: str, resolved: str) -> bool:
     return False
 
 
-def npm_source(name: str, resolved: str, version: str = "") -> str:
+def npm_source(name: str, resolved: str, version: str = "", ov: dict | None = None) -> str:
     if not resolved:
-        return CHECK  # 没写 resolved（打包在上级包里的等）：按包名查 npm
+        return npm_config_source(name, ov)  # 没写 resolved：从配置的 registry 装，按包名查 npm
     if npm_tarball_ok(name, version, resolved):
         return CHECK
     return f"unknown:{resolved}"
 
 
-def npm_lock(text: str):
+def npm_lock(text: str, ov: dict | None = None):
     doc = json.loads(text)
     if "packages" in doc:
         for key, v in doc["packages"].items():
             if "node_modules/" not in key or v.get("link"):
                 continue  # 根项目和工作区包
             name = v.get("name") or key.rsplit("node_modules/", 1)[1]
-            yield "npm", name, npm_source(name, v.get("resolved", ""), v.get("version", ""))
+            yield "npm", name, npm_source(name, v.get("resolved", ""), v.get("version", ""), ov)
     else:  # lockfileVersion 1
         stack = [doc.get("dependencies") or {}]
         while stack:
@@ -593,72 +718,94 @@ def npm_lock(text: str):
                 version = v.get("version", "")
                 if version.startswith(("file:", "link:")):
                     continue
-                yield "npm", name, npm_source(name, v.get("resolved", ""), version)
+                yield "npm", name, npm_source(name, v.get("resolved", ""), version, ov)
                 stack.append(v.get("dependencies") or {})
 
 
-def _pnpm_resolution(line: str) -> dict | None:
-    m = re.match(r"^\s+resolution:\s*\{(.*)\}\s*$", line)
-    if not m:
-        return None
-    return {k: v.strip().strip("'\"") for k, v in re.findall(r"([A-Za-z]+):\s*('[^']*'|\"[^\"]*\"|[^,]+)", m.group(1))}
+def load_yaml_module():
+    """PyYAML：工作流把钉了 SHA-256 的纯 Python 版放在 SECURITY_PYDEPS；拿不到就报错（调用方判红），不退回正则。"""
+    extra = os.environ.get("SECURITY_PYDEPS")
+    if extra and extra not in sys.path:
+        sys.path.insert(0, extra)
+    try:
+        import yaml
+    except ImportError:
+        raise RuntimeError("没有 PyYAML，pnpm 锁文件 / YAML 配置没法可靠解析") from None
+    return yaml
 
 
-def pnpm_source(name: str, ver: str, res: dict | None) -> str:
-    """pnpm 只在包来自 registry 时只记 integrity；记了 tarball / commit / repo / type 的是别的来源。"""
+def yaml_load_all_strict(text: str) -> list:
+    """按 YAML 解析（可多文档），重复键报错：同一个包写两遍时不能只信后一份。"""
+    yaml = load_yaml_module()
+
+    class StrictLoader(yaml.SafeLoader):
+        pass
+
+    def construct_mapping(loader, node, deep=False):
+        loader.flatten_mapping(node)
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ValueError(f"重复键 {key!r}（第 {key_node.start_mark.line + 1} 行）")
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+    StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
+    return list(yaml.load_all(text, Loader=StrictLoader))
+
+
+PNPM_RESOLUTION_KEYS = frozenset({"integrity", "tarball", "commit", "repo", "type", "directory", "path"})
+
+
+def pnpm_source(name: str, ver: str, res: dict, ov: dict | None = None) -> str:
+    """pnpm 只在包来自 registry 时只记 integrity；记了 tarball / commit / repo / type 的是别的来源。
+    只记 integrity 时 pnpm 用的是 .npmrc 等配置里的 registry，配置指到白名单以外就核实不了。"""
     if "://" in ver or ver.startswith(("git", "github:")):
         return f"unknown:{ver}"
-    if res is None:
-        return f"unknown:{name}@{ver} 没有 resolution"
     if set(res) == {"integrity"}:
-        return CHECK
+        return npm_config_source(name, ov)
     if set(res) <= {"integrity", "tarball"} and "tarball" in res and npm_tarball_ok(name, ver, res["tarball"]):
         return CHECK
     return "unknown:" + ", ".join(f"{k}={v}" for k, v in sorted(res.items()) if k != "integrity")
 
 
-def pnpm_lock(text: str):
-    in_packages = False
-    current = None  # (name, ver, resolution)
-
-    def flush():
-        if current:
-            return ("npm", current[0], pnpm_source(*current))
-        return None
-
-    for line in text.splitlines():
-        if line and not line[0].isspace():
-            if (e := flush()):
-                yield e
-            current = None
-            in_packages = line.rstrip() == "packages:"
-            continue
-        if not in_packages:
-            continue
-        m = re.match(r"^  (?! )(['\"]?)(.+?)\1:\s*$", line)  # 只认两格缩进的包名行，不认下面嵌套的键
-        if m:
-            if (e := flush()):
-                yield e
-            current = None
-            key = re.sub(r"\(.*$", "", m.group(2).lstrip("/"))
-            at = key.rfind("@")
+def pnpm_lock(text: str, ov: dict | None = None):
+    """用 YAML 解析器读 packages[键]['resolution']；解析失败、重复键、认不出的版本或结构都抛错（判红）。"""
+    docs = [d for d in yaml_load_all_strict(text) if d is not None]
+    if not docs:
+        raise ValueError("pnpm 锁文件是空的")
+    for doc in docs:
+        if not isinstance(doc, dict):
+            raise ValueError("pnpm 锁文件顶层不是映射")
+        version = str(doc.get("lockfileVersion", ""))
+        if not re.match(r"^(6|9)\.\d+$", version):
+            raise ValueError(f"认不出的 pnpm lockfileVersion {version!r}")
+        packages = doc.get("packages") or {}
+        if not isinstance(packages, dict):
+            raise ValueError("packages 不是映射")
+        for key, val in packages.items():
+            if not isinstance(key, str) or not isinstance(val, dict):
+                raise ValueError(f"认不出的 packages 条目 {key!r}")
+            k = re.sub(r"\(.*$", "", key[1:] if key.startswith("/") else key)  # v6 的前导 / 和 peer 后缀
+            at = k.find("@", 1)
             if at <= 0:
-                continue
-            name, ver = key[:at], key[at + 1:]
+                raise ValueError(f"认不出的包名 {key!r}")
+            name, ver = k[:at], k[at + 1:]
             if ver.startswith(("link:", "file:", "workspace:")):
-                continue
-            current = (name, ver, None)
-        elif current and (res := _pnpm_resolution(line)) is not None:
-            current = (current[0], current[1], res)
-    if (e := flush()):
-        yield e
+                continue  # 仓里自己的包
+            res = val.get("resolution")
+            if (not isinstance(res, dict) or not res or not set(res) <= PNPM_RESOLUTION_KEYS
+                    or not all(isinstance(v, str) for v in res.values())):
+                raise ValueError(f"{key!r} 的 resolution 认不出：{res!r}")
+            yield "npm", name, pnpm_source(name, ver, res, ov)
 
 
 def pypi_index_source(url: str) -> str:
     return CHECK if url.rstrip("/") in PYPI_MIRRORS else f"unknown:{url}"
 
 
-def uv_lock(text: str):
+def uv_lock(text: str, ov: dict | None = None):
     for p in tomllib.loads(text).get("package", []):
         src = p.get("source", {})
         if any(k in src for k in ("editable", "virtual", "directory", "path")):
@@ -669,7 +816,7 @@ def uv_lock(text: str):
             yield "PyPI", p["name"], "unknown:" + (src.get("git") or src.get("url") or json.dumps(src, ensure_ascii=False))
 
 
-def poetry_lock(text: str):
+def poetry_lock(text: str, ov: dict | None = None):
     for p in tomllib.loads(text).get("package", []):
         src = p.get("source") or {}
         kind = src.get("type")
@@ -683,28 +830,92 @@ def poetry_lock(text: str):
             yield "PyPI", p["name"], f"unknown:{kind} {src.get('url', '')}".rstrip()
 
 
-_REQ_INDEX_OPT = re.compile(r"^(-i|--index-url|--extra-index-url|-f|--find-links)(?:\s*=\s*|\s+)(\S+)")
+# requirements 文件里放行的选项：不改包从哪来的。其余选项（-r / -c 包含、未知选项、缩写、指到白名单以外的源）
+# 一律让整份文件的包判「无法核实」，并多记一条以选项本身为名的条目，只有选项没有包的文件也红。
+_REQ_SAFE_FLAGS = frozenset({"--require-hashes", "--prefer-binary", "--pre", "--no-index"})
+_REQ_SAFE_VALUE_OPTS = frozenset({"--only-binary", "--no-binary"})
+_REQ_INDEX_OPTS = frozenset({"-i", "--index-url", "--extra-index-url"})
 
 
-def requirements(text: str):
-    lines = [re.split(r"\s+#", raw, maxsplit=1)[0].strip() for raw in text.splitlines()]
-    # 文件里指了别的索引 / find-links（不在认得的 PyPI 镜像表里）：同名包可能从那里装，整份文件的包都没法按 PyPI 核实
-    foreign = [m.group(2) for l in lines if (m := _REQ_INDEX_OPT.match(l)) and m.group(2).rstrip("/") not in PYPI_MIRRORS]
-    for line in lines:
-        if not line or line.startswith(("#", "-", ".", "/")) or "://" in line.split("@")[0]:
+def _req_logical_lines(text: str) -> list[str]:
+    """pip 的顺序：先接续行（行尾反斜杠），再去注释（行首 # 或空白后的 #）。"""
+    joined, buf = [], ""
+    for raw in text.splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1]
             continue
-        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", line)
-        if m:
-            rest = m.group(3).lstrip()
-            if rest.startswith("@"):
-                yield "PyPI", m.group(1), f"unknown:{rest[1:].strip()}"
-            elif foreign:
-                yield "PyPI", m.group(1), "unknown:文件指了别的源 " + "、".join(foreign)
+        joined.append(buf + raw)
+        buf = ""
+    if buf:
+        joined.append(buf)
+    return [re.split(r"(^|\s)#", l, maxsplit=1)[0].strip() for l in joined]
+
+
+def _local_relative(path: str) -> bool:
+    return bool(path) and "://" not in path and not path.startswith(("/", "~", "\\")) and not re.match(r"^[A-Za-z]:", path) \
+        and not path.startswith(("git+", "hg+", "svn+", "bzr+"))
+
+
+def _req_option_problem(line: str) -> str | None:
+    """以 - 开头的一行：放行返回 None，否则返回原因。"""
+    m = re.match(r"^(--[A-Za-z][A-Za-z-]*|-[A-Za-z])(?:=|\s+)?(.*)$", line)
+    if not m:
+        return f"认不出的选项 {line}"
+    opt, val = m.group(1), m.group(2).strip()
+    if opt in _REQ_SAFE_FLAGS and not val:
+        return None
+    if opt in _REQ_SAFE_VALUE_OPTS and val and " " not in val:
+        return None
+    if opt in ("-e", "--editable") and _local_relative(val):
+        return None
+    if opt in _REQ_INDEX_OPTS and val.rstrip("/") in PYPI_MIRRORS:
+        return None
+    return f"选项 {line}"
+
+
+def requirements(text: str, ov: dict | None = None):
+    pkgs, problems = [], []
+    for line in _req_logical_lines(text):
+        if not line:
+            continue
+        if line.startswith("-"):
+            if (p := _req_option_problem(line)):
+                problems.append(p)
+            continue
+        tokens = line.split()
+        spec_tokens, rest = [], []
+        for i, t in enumerate(tokens):
+            if t.startswith("--"):
+                rest = tokens[i:]
+                break
+            spec_tokens.append(t)
+        spec = " ".join(spec_tokens)
+        j = 0
+        while j < len(rest):  # 包名后面只许跟 --hash
+            if rest[j].startswith("--hash="):
+                j += 1
+            elif rest[j] == "--hash" and j + 1 < len(rest):
+                j += 2
             else:
-                yield "PyPI", m.group(1), CHECK
+                problems.append(f"选项 {' '.join(rest[j:])}")
+                break
+        if _local_relative(spec) and spec.startswith("."):
+            continue  # 仓里自己的本地包
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", spec)
+        if m and m.group(3).lstrip().startswith("@"):
+            pkgs.append((m.group(1), f"unknown:{m.group(3).lstrip()[1:].strip()[:200]}"))
+            continue
+        if not m or "://" in spec.split(";")[0]:
+            pkgs.append((spec[:120], f"unknown:直接地址 {spec[:200]}"))
+            continue
+        pkgs.append((m.group(1), pypi_config_source(ov)))
+    for name, source in pkgs:
+        yield "PyPI", name, (f"unknown:文件里有{'、'.join(problems)[:300]}" if problems else source)
+    for p in problems:
+        yield "PyPI", f"<{p[:120]}>", f"unknown:{p[:300]}"
 
 
-def go_mod(text: str):
+def go_mod(text: str, ov: dict | None = None):
     in_require = False
     for raw in text.splitlines():
         line = raw.split("//", 1)[0].strip()
@@ -724,8 +935,8 @@ PARSERS = {"package-lock.json": npm_lock, "pnpm-lock.yaml": pnpm_lock, "uv.lock"
 PARSED_RE = re.compile(r"(^|/)(package-lock\.json|pnpm-lock\.yaml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod)$")
 
 
-def parse_lockfile(path: str, text: str):
-    return PARSERS.get(path.rsplit("/", 1)[-1], requirements)(text)
+def parse_lockfile(path: str, text: str, ov: dict | None = None):
+    return PARSERS.get(path.rsplit("/", 1)[-1], requirements)(text, ov)
 
 
 def dep_key(eco: str, name: str) -> tuple[str, str]:
@@ -743,12 +954,16 @@ def merge_entries(entries, path: str, found: dict) -> dict:
 def collect_deps(tree: str) -> tuple[dict, list[str]]:
     lock_re = lockfile_re()
     found, skipped = {}, []
+    ov = registry_overrides(tree)
     for path in sorted(p for p in tree_files(tree) if lock_re.search(p) and "/node_modules/" not in "/" + p):
         if not PARSED_RE.search(path):
             skipped.append(path)
             continue
         text = git("show", f"{tree}:{path}").decode("utf-8")
-        merge_entries(parse_lockfile(path, text), path, found)
+        try:
+            merge_entries(parse_lockfile(path, text, ov), path, found)
+        except Exception as e:
+            raise RuntimeError(f"解析 {path}（{tree[:10]}）失败：{e}") from None
     return found, skipped
 
 

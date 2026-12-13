@@ -4,8 +4,8 @@
 # 各 job 按本工作流自己的提交（job.workflow_sha）取这份脚本，不读被检查仓里的同名文件。五项检查加一个汇总：
 #   prep      算这次要看的改动范围（PR：merge-base..head；推送：before..after；定时 / 手动：全量）；
 #             改动碰了 AI 配置或钩子（.claude/、.mcp.json、AGENTS.md、CLAUDE.md、.agents/、.githooks/、任何 hooks 目录）
-#             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）时，在 summary 顶部和 annotation
-#             里标出来，只提醒、不红。
+#             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）、registry 配置（.npmrc、.yarnrc、
+#             .yarnrc.yml、pnpm-workspace.yaml、pip.conf、uv.toml）时，在 summary 顶部和 annotation 里标出来，只提醒、不红。
 #   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
 #   gitleaks  PR 上只扫 base..head 新增的提交（先用 git rev-list 验证区间可用）；推送和定时扫当前整棵树。有发现就红
 #             （误报用仓根 .gitleaksignore 按指纹忽略）；退出码不对、日志里有 ERR、没出报告都算没扫完，也红。
@@ -14,7 +14,9 @@
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
 #   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时
 #             （npmmirror 等同步 npm 的镜像按包名去 npm 查），registry 查不到、请求重试 3 次仍失败、来源认不出
-#             （git、tarball 地址、私有源）都算红，并写明原因；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
+#             （git、tarball 地址、私有源、registry 配置指到别处、requirements 里白名单以外的选项）都算红，并写明原因；
+#             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
+#             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
 #   security  汇总：上面任一红它就红，被跳过的不算红。以后当必过检查用。
 #
@@ -55,6 +57,11 @@ env:
   OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
   ZIZMOR_VERSION: 1.33.1
   ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+  # 新依赖闸解析 pnpm 锁文件和 YAML 配置用的 PyYAML：只取源码包里的纯 Python 部分，不用 pip、不编译。
+  # SHA-256 取自 PyPI 给这个文件记的摘要。升级时版本号、下载地址、SHA-256 一起改。
+  PYYAML_VERSION: 6.0.4
+  PYYAML_URL: https://files.pythonhosted.org/packages/76/b8/c0b780928e2fb1c87e9e375818c6f121da2398b071012d1747be300b83f4/pyyaml-6.0.4.tar.gz
+  PYYAML_SHA256: e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a
   # osv-scanner 认得的锁文件（按文件名，任何目录；node_modules 下的不算）
   LOCKFILE_RE: '(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|composer\.lock|Gemfile\.lock)$'
 
@@ -375,6 +382,17 @@ jobs:
           rm -rf .security-tool
           [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
           echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: 装 PyYAML（纯 Python，校验 SHA-256）
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/security-pydeps"; mkdir -p "$dir"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$dir/pyyaml.tar.gz" "$PYYAML_URL" || { echo "::error::下载 PyYAML 失败：$PYYAML_URL"; exit 1; }
+          echo "$PYYAML_SHA256  $dir/pyyaml.tar.gz" | sha256sum -c --quiet - || { echo "::error::PyYAML 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$dir/pyyaml.tar.gz" -C "$dir" --strip-components=2 "pyyaml-$PYYAML_VERSION/lib/yaml"
+          rm -f "$dir/pyyaml.tar.gz"
+          [ -f "$dir/yaml/__init__.py" ] || { echo "::error::PyYAML 源码包里没有 lib/yaml"; exit 1; }
+          echo "SECURITY_PYDEPS=$dir" >> "$GITHUB_ENV"
 
       - name: 新依赖闸（PR 上写进描述；npm / PyPI 首次发布满 24 小时；来源认不出的判无法核实）
         env:
