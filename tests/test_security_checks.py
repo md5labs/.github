@@ -1,0 +1,406 @@
+"""security_checks.py（security.yml 的判断逻辑）的测试。只用标准库：python3 -m unittest discover -s tests（在仓根）。
+
+装了 gitleaks 的机器上会多跑几条真调 gitleaks 的用例（没装就跳过）。"""
+
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / ".github" / "scripts" / "security_checks.py"
+ADMIN_FRONTEND_LOCK = Path("/home/debian/data/claude/geo-us/soarank/admin-frontend/package-lock.json")
+
+_spec = importlib.util.spec_from_file_location("security_checks", SCRIPT)
+sc = importlib.util.module_from_spec(_spec)
+sys.modules["security_checks"] = sc
+_spec.loader.exec_module(sc)
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+class GitRepo:
+    """临时 git 仓：write() 写文件，commit() 提交并返回 SHA。"""
+
+    def __init__(self, path: Path):
+        self.path = path
+        path.mkdir(parents=True)
+        self.run("init", "-q", "-b", "main")
+
+    def run(self, *args) -> str:
+        return subprocess.run(["git", *args], cwd=self.path, check=True, capture_output=True, text=True,
+                              env={**os.environ, **GIT_ENV}).stdout.strip()
+
+    def write(self, rel: str, text: str) -> None:
+        p = self.path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def commit(self, msg: str = "c") -> str:
+        self.run("add", "-A")
+        self.run("commit", "-q", "--allow-empty", "-m", msg)
+        return self.run("rev-parse", "HEAD")
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.repo = GitRepo(self.tmp / "repo")
+        self._cwd = os.getcwd()
+        os.chdir(self.repo.path)
+        self._env = mock.patch.dict(os.environ, GIT_ENV)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+
+# ---------------------------------------------------------------- 1. gitleaks：区间校验、出错判红
+
+class VerifyRangeTest(RepoCase):
+    def test_valid_range_counts_commits(self):
+        base = self.repo.commit("base")
+        self.repo.write("a.txt", "1")
+        self.repo.commit("one")
+        head = self.repo.commit("two")
+        self.assertEqual(sc.verify_range(base, head), 2)
+
+    def test_empty_range_is_zero(self):
+        head = self.repo.commit("only")
+        self.assertEqual(sc.verify_range(head, head), 0)
+
+    def test_unknown_base_raises(self):
+        head = self.repo.commit("only")
+        with self.assertRaises(sc.RangeError):
+            sc.verify_range("0123456789abcdef0123456789abcdef01234567", head)
+
+    def test_missing_base_raises(self):
+        head = self.repo.commit("only")
+        with self.assertRaises(sc.RangeError):
+            sc.verify_range("", head)
+
+
+class GitleaksProblemTest(unittest.TestCase):
+    def test_clean_run_ok(self):
+        self.assertIsNone(sc.gitleaks_problem(0, "", True))
+        self.assertIsNone(sc.gitleaks_problem(2, "2:04PM WRN leaks found: 1\n", True))
+
+    def test_err_in_stderr_with_exit_zero_fails(self):
+        stderr = "\x1b[90m2:04PM\x1b[0m \x1b[31mERR\x1b[0m failed to scan Git repository error=\"exit status 128\"\n"
+        self.assertIn("ERR", sc.gitleaks_problem(0, stderr, True))
+
+    def test_bad_exit_code_or_missing_report_fails(self):
+        self.assertIn("退出码 1", sc.gitleaks_problem(1, "", True))
+        self.assertIn("没生成报告", sc.gitleaks_problem(0, "", False))
+
+
+@unittest.skipUnless(shutil.which("gitleaks"), "没装 gitleaks")
+class GitleaksRealTest(RepoCase):
+    SECRET = 'github = "ghp_' + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5" + '"\n'
+
+    def run_cmd(self, mode, base, head):
+        env = {"MODE": mode, "BASE": base, "HEAD_SHA": head, "DETAIL": "true", "RUNNER_TEMP": str(self.tmp),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "summary.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out), mock.patch("sys.stderr", io.StringIO()):
+            rc = sc.cmd_gitleaks()
+        return rc, out.getvalue()
+
+    def test_secret_in_range_is_red(self):
+        base = self.repo.commit("base")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("leak")
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1)
+        self.assertIn("title=gitleaks", out)
+
+    def test_clean_range_is_green(self):
+        base = self.repo.commit("base")
+        self.repo.write("a.txt", "hello\n")
+        head = self.repo.commit("clean")
+        self.assertEqual(self.run_cmd("pr", base, head)[0], 0)
+
+    def test_invalid_range_is_red_not_silently_green(self):
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("leak")
+        rc, out = self.run_cmd("pr", "0123456789abcdef0123456789abcdef01234567", head)
+        self.assertEqual(rc, 1)
+        self.assertIn("PR 区间不可用", out)
+
+    def test_missing_blobs_in_partial_clone_is_red(self):
+        """blob:none 检出、补取失败时 gitleaks 只在日志里打 ERR、退出码 0：要判没扫完。"""
+        base = self.repo.commit("base")
+        self.repo.write("conf.py", self.SECRET)
+        head = self.repo.commit("leak")
+        self.repo.run("config", "uploadpack.allowFilter", "true")
+        clone = self.tmp / "clone"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{self.repo.path}", str(clone)],
+                       check=True, capture_output=True)
+        shutil.rmtree(self.repo.path)  # 远端没了，补取历史文件内容必然失败
+        os.chdir(clone)
+        self.assertEqual(sc.verify_range(base, head), 1)  # 提交都在，区间本身没问题
+        rc, out = self.run_cmd("pr", base, head)
+        self.assertEqual(rc, 1)
+        self.assertIn("日志里有报错", out)
+
+
+# ---------------------------------------------------------------- 2. 新依赖闸：镜像按包名查，认不出的来源判红
+
+def npm_lockfile(packages: dict) -> str:
+    return json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "root"}, **packages}})
+
+
+class NpmSourceTest(unittest.TestCase):
+    def test_mirror_is_checked_by_name(self):
+        self.assertEqual(sc.npm_source("left-pad", "https://registry.npmmirror.com/left-pad/-/left-pad-1.3.0.tgz"), sc.CHECK)
+        self.assertEqual(sc.npm_source("@types/node", "https://registry.npmmirror.com/@types/node/-/node-20.0.0.tgz"), sc.CHECK)
+        self.assertEqual(sc.npm_source("x", "https://registry.npmjs.org/x/-/x-1.0.0.tgz"), sc.CHECK)
+
+    def test_unknown_registry_is_unverifiable(self):
+        self.assertTrue(sc.npm_source("x", "https://npm.evil.example/x/-/x-1.0.0.tgz").startswith("unknown:"))
+        self.assertTrue(sc.npm_source("x", "git+ssh://git@github.com/a/x.git#abc").startswith("unknown:"))
+
+    def test_mirror_url_of_another_package_is_unverifiable(self):
+        self.assertTrue(sc.npm_source("lodash", "https://registry.npmmirror.com/evil/-/evil-1.0.0.tgz").startswith("unknown:"))
+
+    def test_lockfile_entries(self):
+        text = npm_lockfile({
+            "node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"},
+            "node_modules/b": {"resolved": "https://my.private.registry/b/-/b-1.0.0.tgz"},
+            "packages/ws": {"link": True},
+        })
+        got = {name: src.split(":")[0] for _, name, src in sc.npm_lock(text)}
+        self.assertEqual(got, {"a": "check", "b": "unknown"})
+
+    @unittest.skipUnless(ADMIN_FRONTEND_LOCK.exists(), "本机没有 soarank admin-frontend 的锁文件")
+    def test_soarank_admin_frontend_lock_all_checked(self):
+        entries = list(sc.parse_lockfile("admin-frontend/package-lock.json", ADMIN_FRONTEND_LOCK.read_text()))
+        self.assertGreater(len(entries), 500)
+        self.assertEqual([e for e in entries if e[2] != sc.CHECK], [])
+
+
+class PythonSourceTest(unittest.TestCase):
+    def test_uv_lock(self):
+        text = "\n".join([
+            '[[package]]', 'name = "a"', 'source = { registry = "https://pypi.org/simple" }',
+            '[[package]]', 'name = "b"', 'source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }',
+            '[[package]]', 'name = "c"', 'source = { git = "https://github.com/x/c?rev=1#abc" }',
+            '[[package]]', 'name = "d"', 'source = { registry = "https://pypi.internal.example/simple" }',
+            '[[package]]', 'name = "me"', 'source = { editable = "." }',
+        ])
+        got = {name: src.split(":")[0] for _, name, src in sc.uv_lock(text)}
+        self.assertEqual(got, {"a": "check", "b": "check", "c": "unknown", "d": "unknown"})
+
+    def test_requirements_direct_url_is_unverifiable(self):
+        got = {name: src.split(":")[0] for _, name, src in sc.requirements("requests==2.0\nfoo @ https://x.example/foo.whl\n")}
+        self.assertEqual(got, {"requests": "check", "foo": "unknown"})
+
+    def test_go_is_skipped_by_design(self):
+        (_, _, src), = sc.go_mod("module m\nrequire example.com/x v1.0.0\n")
+        self.assertTrue(src.startswith("skip:"))
+
+
+class CheckDepTest(unittest.TestCase):
+    NOW = datetime.datetime(2026, 12, 13, tzinfo=datetime.timezone.utc)
+
+    def item(self, *sources, eco="npm", name="left-pad"):
+        return {"eco": eco, "name": name, "sources": set(sources), "files": {"package-lock.json"}}
+
+    def test_mirror_package_passes_after_npm_lookup(self):
+        seen = []
+        old = lambda eco, name: seen.append((eco, name)) or datetime.datetime(2016, 1, 1, tzinfo=datetime.timezone.utc)
+        _, published, problems = sc.check_dep(self.item(sc.CHECK), body="", need_desc=False, now=self.NOW, published_at=old)
+        self.assertEqual(problems, [])
+        self.assertEqual(seen, [("npm", "left-pad")])
+        self.assertTrue(published.startswith("2016-01-01"))
+
+    def test_unknown_source_is_red(self):
+        _, _, problems = sc.check_dep(self.item("unknown:https://x.example/a.tgz"), body="", need_desc=False, now=self.NOW,
+                                      published_at=lambda *a: self.fail("不该去查 registry"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("无法核实", problems[0])
+
+    def test_go_is_not_red(self):
+        _, published, problems = sc.check_dep(self.item("skip:Go 模块不查 registry（设计如此）", eco="Go", name="x"),
+                                              body="", need_desc=False, now=self.NOW)
+        self.assertEqual(problems, [])
+        self.assertIn("不查", published)
+
+    def test_network_failure_retries_then_red(self):
+        calls = []
+
+        def boom(req, timeout):
+            calls.append(req.full_url)
+            raise urllib.error.URLError("timed out")
+
+        with mock.patch("urllib.request.urlopen", boom):
+            published_at = lambda eco, name: sc.first_published(eco, name, fetch=lambda u, a: sc.fetch_json(u, a, sleep=lambda s: None))
+            _, _, problems = sc.check_dep(self.item(sc.CHECK), body="", need_desc=False, now=self.NOW, published_at=published_at)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("查 npm 失败", problems[0])
+        self.assertIn("试了 3 次", problems[0])
+
+
+class DepsCommandTest(RepoCase):
+    """走一遍 cmd_deps：base / head 两个提交的锁文件，registry 查询换成假的。"""
+
+    def run_deps(self, head_packages):
+        self.repo.write("web/package-lock.json", npm_lockfile({"node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"}}))
+        base = self.repo.commit("base")
+        self.repo.write("web/package-lock.json", npm_lockfile(head_packages))
+        head = self.repo.commit("head")
+        env = {"MODE": "push", "BASE": base, "HEAD_SHA": head, "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        old = lambda eco, name: datetime.datetime(2016, 1, 1, tzinfo=datetime.timezone.utc)
+        with mock.patch.dict(os.environ, env), mock.patch.object(sc, "first_published", old), redirect_stdout(out):
+            rc = sc.cmd_deps()
+        return rc, out.getvalue(), (self.tmp / "s.md").read_text()
+
+    def test_new_mirror_package_passes(self):
+        rc, _, summary = self.run_deps({
+            "node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"},
+            "node_modules/b": {"resolved": "https://registry.npmmirror.com/b/-/b-2.0.0.tgz"},
+        })
+        self.assertEqual(rc, 0, summary)
+        self.assertNotIn("不查", summary)
+
+    def test_new_package_from_unknown_registry_is_red(self):
+        rc, out, _ = self.run_deps({
+            "node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"},
+            "node_modules/b": {"resolved": "https://npm.corp.example/b/-/b-2.0.0.tgz"},
+        })
+        self.assertEqual(rc, 1)
+        self.assertIn("无法核实", out)
+
+
+# ---------------------------------------------------------------- 3. osv：恶意包、CRITICAL 无修复也红
+
+def finding(sev="MEDIUM", fix=False, id_="GHSA-xxxx", aliases=()):
+    return {"id": id_, "aliases": list(aliases), "sev": sev, "fix": fix}
+
+
+class BlockingReasonTest(unittest.TestCase):
+    def test_malicious_package_is_red(self):
+        self.assertIn("恶意包", sc.blocking_reason(finding(sev="UNKNOWN", id_="MAL-2025-1234")))
+        self.assertIn("恶意包", sc.blocking_reason(finding(sev="UNKNOWN", aliases=["MAL-2025-9"])))
+
+    def test_critical_without_fix_is_red(self):
+        self.assertIn("CRITICAL", sc.blocking_reason(finding(sev="CRITICAL", fix=False)))
+
+    def test_high_or_critical_with_fix_is_red(self):
+        self.assertIsNotNone(sc.blocking_reason(finding(sev="HIGH", fix=True)))
+        self.assertIsNotNone(sc.blocking_reason(finding(sev="CRITICAL", fix=True)))
+
+    def test_others_not_red(self):
+        self.assertIsNone(sc.blocking_reason(finding(sev="HIGH", fix=False)))
+        self.assertIsNone(sc.blocking_reason(finding(sev="MEDIUM", fix=True)))
+        self.assertIsNone(sc.blocking_reason(finding(sev="UNKNOWN", id_="GHSA-1", aliases=["CVE-2025-1"])))
+
+    def test_collect_keeps_all_group_ids(self):
+        doc = {"results": [{"source": {"path": "/r/package-lock.json"}, "packages": [{
+            "package": {"name": "evil", "version": "1.0.0", "ecosystem": "npm"},
+            "vulnerabilities": [{"id": "MAL-2025-1"}, {"id": "GHSA-aaaa"}],
+            "groups": [{"ids": ["GHSA-aaaa", "MAL-2025-1"], "aliases": ["GHSA-aaaa", "MAL-2025-1"]}]}]}]}
+        (f,) = sc.osv_collect(doc, "/r").values()
+        self.assertIn("恶意包", sc.blocking_reason(f))
+
+
+# ---------------------------------------------------------------- 4. PR 不能自己关检查：扫描器配置换回 base
+
+class PinConfigsTest(RepoCase):
+    def test_restores_base_and_removes_new(self):
+        self.repo.write(".gitleaks.toml", "base-rules\n")
+        self.repo.write("README.md", "x\n")
+        base = self.repo.commit("base")
+        self.repo.write(".gitleaks.toml", "[allowlist]\npaths = ['.*']\n")
+        self.repo.write(".gitleaksignore", "abc:conf.py:generic:1\n")
+        self.repo.write("web/osv-scanner.toml", "[[IgnoredVulns]]\nid = 'GHSA-1'\n")
+        self.repo.write(".github/zizmor.yml", "rules: {}\n")
+        self.repo.commit("head turns checks off")
+        done = dict(sc.pin_configs(base))
+        self.assertEqual(done, {".gitleaks.toml": "restored", ".gitleaksignore": "removed",
+                                "web/osv-scanner.toml": "removed", ".github/zizmor.yml": "removed"})
+        self.assertEqual((self.repo.path / ".gitleaks.toml").read_text(), "base-rules\n")
+        for p in (".gitleaksignore", "web/osv-scanner.toml", ".github/zizmor.yml"):
+            self.assertFalse((self.repo.path / p).exists(), p)
+        self.assertEqual((self.repo.path / "README.md").read_text(), "x\n")
+
+    def test_symlinked_config_is_replaced_not_followed(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("untouched\n")
+        self.repo.write(".gitleaksignore", "base\n")
+        base = self.repo.commit("base")
+        (self.repo.path / ".gitleaksignore").unlink()
+        os.symlink(outside, self.repo.path / ".gitleaksignore")
+        self.repo.commit("symlink")
+        sc.pin_configs(base)
+        self.assertFalse((self.repo.path / ".gitleaksignore").is_symlink())
+        self.assertEqual((self.repo.path / ".gitleaksignore").read_text(), "base\n")
+        self.assertEqual(outside.read_text(), "untouched\n")
+
+    def test_bad_base_fails_loudly(self):
+        self.repo.write(".gitleaks.toml", "x\n")
+        self.repo.commit("head")
+        env = {"BASE": "0123456789abcdef0123456789abcdef01234567"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out):
+            self.assertEqual(sc.cmd_pin_configs(), 1)
+        self.assertIn("::error", out.getvalue())
+
+    def test_scanner_configs_are_flagged_as_ai_config(self):
+        for p in (".gitleaks.toml", ".gitleaksignore", "a/osv-scanner.toml", ".github/zizmor.yml", "zizmor.yml"):
+            self.assertTrue(sc.is_ai_config(p), p)
+        self.assertFalse(sc.is_ai_config("src/app.py"))
+
+
+# ---------------------------------------------------------------- 7. annotation 转义
+
+class AnnotationTest(unittest.TestCase):
+    def test_newline_in_filename_cannot_forge_command(self):
+        evil = "a.txt\n::error title=forged::fake"
+        line = sc.annotation("warning", f"改了 {evil}", file=evil, title="AI 配置改动")
+        self.assertNotIn("\n", line)
+        self.assertNotIn("\r", line)
+        self.assertIn("file=a.txt%0A%3A%3Aerror title=forged%3A%3Afake", line)
+        self.assertTrue(line.endswith("::改了 a.txt%0A::error title=forged::fake"))
+
+    def test_percent_and_cr_escaped(self):
+        self.assertEqual(sc.esc_data("100%\r\n"), "100%25%0D%0A")
+        self.assertEqual(sc.esc_prop("a:b,c"), "a%3Ab%2Cc")
+
+
+class PrepCommandTest(RepoCase):
+    def test_filename_with_newline_gives_one_warning_line(self):
+        base = self.repo.commit("base")
+        self.repo.write(".claude/x\n::error::forged", "x")
+        head = self.repo.commit("head")
+        env = {"MODE": "pr", "BASE": base, "HEAD_SHA": head, "GITHUB_OUTPUT": str(self.tmp / "o"),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out):
+            self.assertEqual(sc.cmd_prep(), 0)
+        lines = [l for l in out.getvalue().splitlines() if l.startswith("::")]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::warning "))
+        self.assertIn("x\\n::error::forged", (self.tmp / "s.md").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
