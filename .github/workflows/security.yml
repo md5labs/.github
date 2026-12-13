@@ -8,8 +8,9 @@
 #   osv       PR 上分别扫 base 和 head 的锁文件，只在「head 新出现、HIGH 或 CRITICAL、有修复版本」时红，其余进 summary；
 #             推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
-#   deps      新依赖闸（只在 PR 上、锁文件有变动时）：锁文件里新出现的包名必须写进 PR 描述（Dependabot 的 PR 免这条），
-#             npm / PyPI 上的包首次发布要满 24 小时；registry 查不到或请求失败也算红，并写明原因。
+#   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时，
+#             registry 查不到或请求失败也算红，并写明原因；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
+#             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。
 #   security  汇总：上面任一红它就红，被跳过的不算红。以后当必过检查用。
 #
 # 各仓的调用文件（例子见 md5labs/agent-platform 的 .github/workflows/security.yml）：
@@ -517,7 +518,7 @@ jobs:
   deps:
     name: new-deps
     needs: prep
-    if: needs.prep.outputs.mode == 'pr' && needs.prep.outputs.lock_changed == 'true'
+    if: (needs.prep.outputs.mode == 'pr' || needs.prep.outputs.mode == 'push') && needs.prep.outputs.lock_changed == 'true'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 15
     steps:
@@ -528,8 +529,9 @@ jobs:
           fetch-depth: 0
           filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取 base 的锁文件，见上面的注释
 
-      - name: 新依赖闸（写进描述、首次发布满 24 小时）
+      - name: 新依赖闸（PR 上写进描述；npm / PyPI 首次发布满 24 小时）
         env:
+          MODE: ${{ needs.prep.outputs.mode }}
           BASE: ${{ needs.prep.outputs.base }}
           HEAD_SHA: ${{ needs.prep.outputs.head }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -543,6 +545,7 @@ jobs:
           base, head = os.environ["BASE"], os.environ["HEAD_SHA"]
           body = (os.environ.get("PR_BODY") or "").lower()
           dependabot = os.environ.get("PR_AUTHOR") == "dependabot[bot]"
+          need_desc = os.environ["MODE"] == "pr" and not dependabot
           min_age = datetime.timedelta(hours=24)
           now = datetime.datetime.now(datetime.timezone.utc)
           parsed_re = re.compile(r"(^|/)(package-lock\.json|pnpm-lock\.yaml|uv\.lock|poetry\.lock|requirements[^/]*\.txt|go\.mod)$")
@@ -699,7 +702,7 @@ jobs:
 
           def check(item):
               problems, published = [], ""
-              if not dependabot and not in_body(item["eco"], item["name"]):
+              if need_desc and not in_body(item["eco"], item["name"]):
                   problems.append("没写进 PR 描述")
               if item["eco"] in ("npm", "PyPI") and item["registry"]:
                   where = "npm" if item["eco"] == "npm" else "PyPI"
@@ -722,13 +725,14 @@ jobs:
           bad = [r for r in results if r[2]]
           lines = ["## 新依赖闸", "",
                    f"锁文件里新出现 {len(new)} 个包名，不过 {len(bad)} 个。"
-                   + ("（Dependabot 的 PR，免「写进描述」这条。）" if dependabot else ""), ""]
+                   + ("（Dependabot 的 PR，免「写进描述」这条。）" if dependabot and os.environ["MODE"] == "pr" else "")
+                   + ("（推送没有 PR 描述，只查 registry。）" if os.environ["MODE"] != "pr" else ""), ""]
           if results:
               lines += ["| 包 | 生态 | 首次发布 | 结论 |", "|---|---|---|---|"]
               for item, published, problems in results:
                   lines.append(f"| {item['name']} | {item['eco']} | {published or '-'} | {'；'.join(problems) or '通过'} |")
               lines.append("")
-          if bad and not dependabot:
+          if bad and need_desc:
               lines.append("新依赖要在 PR 描述里写出包名（说明为什么要加），并等它在 registry 上首次发布满 24 小时再合。")
           if skipped:
               lines.append("下列锁文件格式本闸不解析，里面的新包没核：" + "、".join(f"`{p}`" for p in skipped))
