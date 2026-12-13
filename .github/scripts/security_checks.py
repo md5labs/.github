@@ -543,16 +543,38 @@ PYPI_MIRRORS = frozenset({
 CHECK = "check"
 
 
-def npm_source(name: str, resolved: str) -> str:
+def _segments_ok(path: str) -> bool:
+    return all(seg not in ("", ".", "..") for seg in path.split("/"))
+
+
+def npm_tarball_ok(name: str, version: str, resolved: str) -> bool:
+    """resolved 要精确是认得的源上这个包这个版本的 tarball：<源前缀><名>/-/<去 scope 的名>-<版本>.tgz。
+    解码前后都不许有 . / .. / 空路径段，不许带 query、fragment、账号口令、端口，防 ../ 或 %2e%2e 绕到别的包。"""
+    if not version:
+        return False
+    try:
+        u = urllib.parse.urlsplit(resolved)
+    except ValueError:
+        return False
+    if u.scheme != "https" or u.query or u.fragment or u.username or u.password or u.port is not None:
+        return False
+    expected = f"{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
+    for prefix in NPM_MIRRORS:
+        p = urllib.parse.urlsplit(prefix)
+        if u.hostname != p.hostname or not u.path.startswith(p.path):
+            continue
+        rest = u.path[len(p.path):]
+        decoded = urllib.parse.unquote(rest)
+        if _segments_ok(rest) and _segments_ok(decoded) and decoded == expected:
+            return True
+    return False
+
+
+def npm_source(name: str, resolved: str, version: str = "") -> str:
     if not resolved:
         return CHECK  # 没写 resolved（打包在上级包里的等）：按包名查 npm
-    for prefix in NPM_MIRRORS:
-        if resolved.startswith(prefix):
-            rest = urllib.parse.unquote(resolved[len(prefix):])
-            # 地址要是这个包自己的 tarball（<名>/-/…），不然按包名查 npm 查的是另一个东西
-            if rest.startswith(name + "/-/"):
-                return CHECK
-            return f"unknown:{resolved}（地址不是 {name} 的包）"
+    if npm_tarball_ok(name, version, resolved):
+        return CHECK
     return f"unknown:{resolved}"
 
 
@@ -563,7 +585,7 @@ def npm_lock(text: str):
             if "node_modules/" not in key or v.get("link"):
                 continue  # 根项目和工作区包
             name = v.get("name") or key.rsplit("node_modules/", 1)[1]
-            yield "npm", name, npm_source(name, v.get("resolved", ""))
+            yield "npm", name, npm_source(name, v.get("resolved", ""), v.get("version", ""))
     else:  # lockfileVersion 1
         stack = [doc.get("dependencies") or {}]
         while stack:
@@ -571,27 +593,65 @@ def npm_lock(text: str):
                 version = v.get("version", "")
                 if version.startswith(("file:", "link:")):
                     continue
-                yield "npm", name, npm_source(name, v.get("resolved", ""))
+                yield "npm", name, npm_source(name, v.get("resolved", ""), version)
                 stack.append(v.get("dependencies") or {})
+
+
+def _pnpm_resolution(line: str) -> dict | None:
+    m = re.match(r"^\s+resolution:\s*\{(.*)\}\s*$", line)
+    if not m:
+        return None
+    return {k: v.strip().strip("'\"") for k, v in re.findall(r"([A-Za-z]+):\s*('[^']*'|\"[^\"]*\"|[^,]+)", m.group(1))}
+
+
+def pnpm_source(name: str, ver: str, res: dict | None) -> str:
+    """pnpm 只在包来自 registry 时只记 integrity；记了 tarball / commit / repo / type 的是别的来源。"""
+    if "://" in ver or ver.startswith(("git", "github:")):
+        return f"unknown:{ver}"
+    if res is None:
+        return f"unknown:{name}@{ver} 没有 resolution"
+    if set(res) == {"integrity"}:
+        return CHECK
+    if set(res) <= {"integrity", "tarball"} and "tarball" in res and npm_tarball_ok(name, ver, res["tarball"]):
+        return CHECK
+    return "unknown:" + ", ".join(f"{k}={v}" for k, v in sorted(res.items()) if k != "integrity")
 
 
 def pnpm_lock(text: str):
     in_packages = False
+    current = None  # (name, ver, resolution)
+
+    def flush():
+        if current:
+            return ("npm", current[0], pnpm_source(*current))
+        return None
+
     for line in text.splitlines():
         if line and not line[0].isspace():
+            if (e := flush()):
+                yield e
+            current = None
             in_packages = line.rstrip() == "packages:"
             continue
-        m = in_packages and re.match(r"^  (['\"]?)(.+?)\1:\s*$", line)
-        if not m:
+        if not in_packages:
             continue
-        key = re.sub(r"\(.*$", "", m.group(2).lstrip("/"))
-        at = key.rfind("@")
-        if at <= 0:
-            continue
-        name, ver = key[:at], key[at + 1:]
-        if ver.startswith(("link:", "file:", "workspace:")):
-            continue
-        yield "npm", name, f"unknown:{ver}" if "://" in ver or ver.startswith(("git", "github:")) else CHECK
+        m = re.match(r"^  (?! )(['\"]?)(.+?)\1:\s*$", line)  # 只认两格缩进的包名行，不认下面嵌套的键
+        if m:
+            if (e := flush()):
+                yield e
+            current = None
+            key = re.sub(r"\(.*$", "", m.group(2).lstrip("/"))
+            at = key.rfind("@")
+            if at <= 0:
+                continue
+            name, ver = key[:at], key[at + 1:]
+            if ver.startswith(("link:", "file:", "workspace:")):
+                continue
+            current = (name, ver, None)
+        elif current and (res := _pnpm_resolution(line)) is not None:
+            current = (current[0], current[1], res)
+    if (e := flush()):
+        yield e
 
 
 def pypi_index_source(url: str) -> str:
@@ -623,15 +683,25 @@ def poetry_lock(text: str):
             yield "PyPI", p["name"], f"unknown:{kind} {src.get('url', '')}".rstrip()
 
 
+_REQ_INDEX_OPT = re.compile(r"^(-i|--index-url|--extra-index-url|-f|--find-links)(?:\s*=\s*|\s+)(\S+)")
+
+
 def requirements(text: str):
-    for raw in text.splitlines():
-        line = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+    lines = [re.split(r"\s+#", raw, maxsplit=1)[0].strip() for raw in text.splitlines()]
+    # 文件里指了别的索引 / find-links（不在认得的 PyPI 镜像表里）：同名包可能从那里装，整份文件的包都没法按 PyPI 核实
+    foreign = [m.group(2) for l in lines if (m := _REQ_INDEX_OPT.match(l)) and m.group(2).rstrip("/") not in PYPI_MIRRORS]
+    for line in lines:
         if not line or line.startswith(("#", "-", ".", "/")) or "://" in line.split("@")[0]:
             continue
         m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$", line)
         if m:
             rest = m.group(3).lstrip()
-            yield "PyPI", m.group(1), f"unknown:{rest[1:].strip()}" if rest.startswith("@") else CHECK
+            if rest.startswith("@"):
+                yield "PyPI", m.group(1), f"unknown:{rest[1:].strip()}"
+            elif foreign:
+                yield "PyPI", m.group(1), "unknown:文件指了别的源 " + "、".join(foreign)
+            else:
+                yield "PyPI", m.group(1), CHECK
 
 
 def go_mod(text: str):
@@ -680,6 +750,19 @@ def collect_deps(tree: str) -> tuple[dict, list[str]]:
         text = git("show", f"{tree}:{path}").decode("utf-8")
         merge_entries(parse_lockfile(path, text), path, found)
     return found, skipped
+
+
+def changed_deps(base_pkgs: dict, head_pkgs: dict) -> list[tuple[dict, bool]]:
+    """按（包名, 来源）比：新包名，或已有包名在 head 里多了 base 没有的来源（resolved 换了源、改成 git / tarball）。
+    返回 [(只带新来源的条目, 是不是新包名)]。"""
+    out = []
+    for k in sorted(head_pkgs):
+        h, b = head_pkgs[k], base_pkgs.get(k)
+        if b is None:
+            out.append((h, True))
+        elif added := h["sources"] - b["sources"]:
+            out.append(({**h, "sources": added}, False))
+    return out
 
 
 def in_body(body: str, eco: str, name: str) -> bool:
@@ -763,19 +846,23 @@ def cmd_deps() -> int:
     except Exception as e:  # 解析不了不能放过
         annotate("error", f"解析锁文件失败：{e}", title="新依赖闸")
         return 1
-    new = [head_pkgs[k] for k in sorted(set(head_pkgs) - set(base_pkgs))]
+    todo = changed_deps(base_pkgs, head_pkgs)
+    n_new = sum(1 for _, is_new in todo if is_new)
+    # 写进 PR 描述只要求新包名；已有包名换了来源的照样查来源和 registry
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-        results = list(pool.map(lambda it: check_dep(it, body=body, need_desc=need_desc, now=now), new))
+        results = list(pool.map(lambda t: check_dep(t[0], body=body, need_desc=need_desc and t[1], now=now), todo))
+    changed_names = {id(it) for it, is_new in todo if not is_new}
     bad = [r for r in results if r[2]]
     lines = ["## 新依赖闸", "",
-             f"锁文件里新出现 {len(new)} 个包名，不过 {len(bad)} 个。"
+             f"锁文件里新出现 {n_new} 个包名、{len(todo) - n_new} 个已有包名换了来源，不过 {len(bad)} 个。"
              + ("（Dependabot 的 PR，免「写进描述」这条。）" if dependabot and mode == "pr" else "")
              + ("（推送没有 PR 描述，只查 registry。）" if mode != "pr" else ""), ""]
     if results:
         lines += ["| 包 | 生态 | 首次发布 | 结论 |", "|---|---|---|---|"]
         for item, published, problems in results:
             verdict = ("；".join(problems) or "通过").replace("|", "\\|")
-            lines.append(f"| {md_code(item['name'])} | {item['eco']} | {published or '-'} | {verdict} |")
+            label = md_code(item["name"]) + ("（来源变了）" if id(item) in changed_names else "")
+            lines.append(f"| {label} | {item['eco']} | {published or '-'} | {verdict} |")
         lines.append("")
     if bad and need_desc:
         lines.append("新依赖要在 PR 描述里写出包名（说明为什么要加），并等它在 registry 上首次发布满 24 小时再合。")

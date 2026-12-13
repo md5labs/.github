@@ -163,21 +163,40 @@ class GitleaksRealTest(RepoCase):
 # ---------------------------------------------------------------- 2. 新依赖闸：镜像按包名查，认不出的来源判红
 
 def npm_lockfile(packages: dict) -> str:
+    """packages 里没写 version 的，按 resolved 里的 tarball 名补上。"""
+    for v in packages.values():
+        if "resolved" in v and "version" not in v:
+            v["version"] = v["resolved"].rsplit("-", 1)[-1].removesuffix(".tgz")
     return json.dumps({"lockfileVersion": 3, "packages": {"": {"name": "root"}, **packages}})
 
 
 class NpmSourceTest(unittest.TestCase):
     def test_mirror_is_checked_by_name(self):
-        self.assertEqual(sc.npm_source("left-pad", "https://registry.npmmirror.com/left-pad/-/left-pad-1.3.0.tgz"), sc.CHECK)
-        self.assertEqual(sc.npm_source("@types/node", "https://registry.npmmirror.com/@types/node/-/node-20.0.0.tgz"), sc.CHECK)
-        self.assertEqual(sc.npm_source("x", "https://registry.npmjs.org/x/-/x-1.0.0.tgz"), sc.CHECK)
+        self.assertEqual(sc.npm_source("left-pad", "https://registry.npmmirror.com/left-pad/-/left-pad-1.3.0.tgz", "1.3.0"), sc.CHECK)
+        self.assertEqual(sc.npm_source("@types/node", "https://registry.npmmirror.com/@types/node/-/node-20.0.0.tgz", "20.0.0"), sc.CHECK)
+        self.assertEqual(sc.npm_source("@types/node", "https://registry.npmjs.org/@types%2fnode/-/node-20.0.0.tgz", "20.0.0"), sc.CHECK)
+        self.assertEqual(sc.npm_source("x", "https://registry.npmjs.org/x/-/x-1.0.0.tgz", "1.0.0"), sc.CHECK)
 
     def test_unknown_registry_is_unverifiable(self):
-        self.assertTrue(sc.npm_source("x", "https://npm.evil.example/x/-/x-1.0.0.tgz").startswith("unknown:"))
-        self.assertTrue(sc.npm_source("x", "git+ssh://git@github.com/a/x.git#abc").startswith("unknown:"))
+        self.assertTrue(sc.npm_source("x", "https://npm.evil.example/x/-/x-1.0.0.tgz", "1.0.0").startswith("unknown:"))
+        self.assertTrue(sc.npm_source("x", "git+ssh://git@github.com/a/x.git#abc", "1.0.0").startswith("unknown:"))
 
     def test_mirror_url_of_another_package_is_unverifiable(self):
-        self.assertTrue(sc.npm_source("lodash", "https://registry.npmmirror.com/evil/-/evil-1.0.0.tgz").startswith("unknown:"))
+        self.assertTrue(sc.npm_source("lodash", "https://registry.npmmirror.com/evil/-/evil-1.0.0.tgz", "1.0.0").startswith("unknown:"))
+
+    def test_mirror_url_tricks_are_unverifiable(self):
+        for url in [
+            "https://registry.npmmirror.com/lodash/-/../../evil/-/evil-1.0.0.tgz",
+            "https://registry.npmmirror.com/lodash/-/%2e%2e/%2e%2e/evil/-/lodash-4.17.21.tgz",
+            "https://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz/../../evil/-/evil-1.0.0.tgz",
+            "https://registry.npmmirror.com/lodash/-/lodash-4.17.20.tgz",          # 版本对不上
+            "https://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz?x=1",      # 带 query
+            "https://registry.npmmirror.com.evil.example/lodash/-/lodash-4.17.21.tgz",
+            "https://user@registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz",
+            "http://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz",
+        ]:
+            self.assertTrue(sc.npm_source("lodash", url, "4.17.21").startswith("unknown:"), url)
+        self.assertEqual(sc.npm_source("lodash", "https://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz", "4.17.21"), sc.CHECK)
 
     def test_lockfile_entries(self):
         text = npm_lockfile({
@@ -211,9 +230,83 @@ class PythonSourceTest(unittest.TestCase):
         got = {name: src.split(":")[0] for _, name, src in sc.requirements("requests==2.0\nfoo @ https://x.example/foo.whl\n")}
         self.assertEqual(got, {"requests": "check", "foo": "unknown"})
 
+    def test_requirements_foreign_index_marks_whole_file(self):
+        for opt in ("--index-url https://pypi.evil.example/simple", "-i https://pypi.evil.example/simple",
+                    "--extra-index-url=https://pypi.evil.example/simple", "-f https://evil.example/wheels/",
+                    "--find-links https://evil.example/wheels/"):
+            got = {name: src.split(":")[0] for _, name, src in sc.requirements(f"{opt}\nrequests==2.0\nflask\n")}
+            self.assertEqual(got, {"requests": "unknown", "flask": "unknown"}, opt)
+
+    def test_requirements_mirror_index_still_checked(self):
+        got = {name: src for _, name, src in sc.requirements("-i https://pypi.tuna.tsinghua.edu.cn/simple/\nrequests==2.0\n")}
+        self.assertEqual(got, {"requests": sc.CHECK})
+
     def test_go_is_skipped_by_design(self):
         (_, _, src), = sc.go_mod("module m\nrequire example.com/x v1.0.0\n")
         self.assertTrue(src.startswith("skip:"))
+
+
+PNPM = """lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  a@1.0.0:
+    resolution: {integrity: sha512-aaa}
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+
+  '@s/b@2.0.0':
+    resolution: {integrity: sha512-bbb, tarball: https://registry.npmmirror.com/@s/b/-/b-2.0.0.tgz}
+
+  c@3.0.0:
+    resolution: {integrity: sha512-ccc, tarball: https://npm.evil.example/c/-/c-3.0.0.tgz}
+
+  d@4.0.0:
+    resolution: {commit: abc123, repo: https://github.com/x/d.git, type: git}
+
+  e@https://codeload.github.com/x/e/tar.gz/abc:
+    resolution: {tarball: https://codeload.github.com/x/e/tar.gz/abc}
+
+snapshots:
+
+  a@1.0.0: {}
+"""
+
+
+class PnpmLockTest(unittest.TestCase):
+    def test_resolution_decides_source(self):
+        got = {name: src.split(":")[0] for _, name, src in sc.pnpm_lock(PNPM)}
+        self.assertEqual(got, {"a": "check", "@s/b": "check", "c": "unknown", "d": "unknown", "e": "unknown"})
+
+    def test_nested_keys_are_not_packages(self):
+        names = [name for _, name, _ in sc.pnpm_lock(PNPM)]
+        self.assertNotIn("@types/react", [n.strip(" '") for n in names])
+        self.assertEqual(len(names), 5)
+
+
+class ChangedDepsTest(unittest.TestCase):
+    def pkgs(self, **sources):
+        return {("npm", n): {"eco": "npm", "name": n, "sources": set(s), "files": {"l"}} for n, s in sources.items()}
+
+    def test_same_name_same_source_is_not_rechecked(self):
+        self.assertEqual(sc.changed_deps(self.pkgs(a=[sc.CHECK]), self.pkgs(a=[sc.CHECK])), [])
+
+    def test_same_name_new_source_is_checked(self):
+        (item, is_new), = sc.changed_deps(self.pkgs(a=[sc.CHECK]), self.pkgs(a=[sc.CHECK, "unknown:git+https://x/a.git"]))
+        self.assertFalse(is_new)
+        self.assertEqual(item["sources"], {"unknown:git+https://x/a.git"})
+
+    def test_new_name_is_new(self):
+        (item, is_new), = sc.changed_deps(self.pkgs(), self.pkgs(b=[sc.CHECK]))
+        self.assertTrue(is_new)
 
 
 class CheckDepTest(unittest.TestCase):
@@ -280,6 +373,16 @@ class DepsCommandTest(RepoCase):
         })
         self.assertEqual(rc, 0, summary)
         self.assertNotIn("不查", summary)
+
+    def test_existing_package_switched_to_unknown_source_is_red(self):
+        rc, out, summary = self.run_deps({"node_modules/a": {"resolved": "https://npm.corp.example/a/-/a-1.0.0.tgz"}})
+        self.assertEqual(rc, 1)
+        self.assertIn("无法核实", out)
+        self.assertIn("来源变了", summary)
+
+    def test_existing_package_same_source_passes(self):
+        rc, _, summary = self.run_deps({"node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"}})
+        self.assertEqual(rc, 0, summary)
 
     def test_new_package_from_unknown_registry_is_red(self):
         rc, out, _ = self.run_deps({
