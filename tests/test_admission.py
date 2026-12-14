@@ -711,5 +711,68 @@ class PublishTest(unittest.TestCase):
                         api_url="https://api", call=api)
 
 
+class Round2Test(RepoCase):
+    def test_pyproject_coverage_value_change_is_manual(self):
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.coverage.run]\nsource = ['src']\n")
+        base = self.repo.commit("pyproject")
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.coverage.run]\nsource = ['src/core']\n")
+        result, _ = self.judge(base=base)
+        self.assertIn("改了测试运行器配置：pyproject.toml", "\n".join(result["reasons"]))
+        # 只改格式（值不变）不算
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.coverage.run]\nsource = [ \"src\" ]\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(result["tier"], "auto")
+
+    def test_unparsable_pyproject_is_manual(self):
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n")
+        base = self.repo.commit("pyproject")
+        self.repo.write("pyproject.toml", "[project\nname = 'x'\n")
+        result, _ = self.judge(base=base)
+        self.assertIn("改了测试运行器配置：pyproject.toml", "\n".join(result["reasons"]))
+
+    def test_other_pytest_config_names(self):
+        for name in (".pytest.ini", "pytest.toml", ".pytest.toml"):
+            with self.subTest(name=name):
+                self.repo.write(name, "[pytest]\nminversion = 8\n")
+                result, _ = self.judge()
+                self.assertIn(f"改了测试运行器配置：{name}", "\n".join(result["reasons"]))
+                self.repo.rm(name)
+        self.repo.write("pytest.toml", "[pytest]\naddopts = ['-k', 'not slow']\n")
+        result, _ = self.judge()
+        self.assertEqual(self.kinds(result), ["skip_added"])
+
+    def test_vite_config_with_test_block(self):
+        self.repo.write("vite.config.ts", "export default { plugins: [], test: { environment: 'node' } }\n")
+        base = self.repo.commit("vite")
+        self.repo.write("vite.config.ts", "export default { plugins: [], test: { environment: 'jsdom' } }\n")
+        result, _ = self.judge(base=base)
+        self.assertIn("改了测试运行器配置：vite.config.ts", "\n".join(result["reasons"]))
+
+    def test_vite_config_without_test_block_is_not_runner_config(self):
+        self.repo.write("vite.config.ts", "export default { plugins: [] }\n")
+        base = self.repo.commit("vite")
+        self.repo.write("vite.config.ts", "export default { plugins: [react()] }\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(result["tier"], "auto")
+
+    def test_renamed_test_case_is_manual_not_weakening(self):
+        self.repo.write("tests/test_math.py", PY_TEST.replace("def test_sub", "def test_subtract"))
+        result, rc = self.judge()
+        self.assertEqual((result["weakening"], result["tier"], rc), ([], "manual", 0))
+        self.assertIn("已有测试用例改名或消失：tests/test_math.py（test_sub）", "\n".join(result["reasons"]))
+
+    def test_renamed_js_case_is_manual(self):
+        self.repo.write("web/a.test.ts", "test('adds', () => { expect(1).toBe(1) })\n")
+        base = self.repo.commit("js")
+        self.repo.write("web/a.test.ts", "test('sums', () => { expect(1).toBe(1) })\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(result["weakening"], [])
+        self.assertIn("web/a.test.ts（adds）", "\n".join(result["reasons"]))
+
+    def test_test_names(self):
+        names = adm.test_names("def test_a():\n    pass\nfunc TestB(t *testing.T) {}\nit(\"c d\", f)\nspecify('e', f)\n")
+        self.assertEqual(sorted(names), ["TestB", "c d", "e", "test_a"])
+
+
 if __name__ == "__main__":
     unittest.main()

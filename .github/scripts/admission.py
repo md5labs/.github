@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -63,12 +64,12 @@ BOOL_KEYS = ("manual_only",)
 
 # 阈值在这些文件里找（另加 test_globs 命中的测试文件）。覆盖率按指标给的阈值（lines、branches…）只在覆盖率配置里认。
 TEST_CONFIG_GLOBS = [
-    "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", ".coveragerc", "noxfile.py", "package.json",
-    "jest.config.*", "vitest.config.*", "vitest.workspace.*", "playwright.config.*", "karma.conf.*",
+    "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", ".coveragerc",
+    "noxfile.py", "package.json", "jest.config.*", "vitest.config.*", "vite.config.*", "vitest.workspace.*", "playwright.config.*", "karma.conf.*",
     ".nycrc*", ".c8rc*", ".mocharc*", "codecov.yml", ".codecov.yml", "Makefile", "justfile",
     ".github/workflows/**",
 ]
-COVERAGE_CONFIG_GLOBS = ["package.json", "jest.config.*", "vitest.config.*", ".nycrc*", ".c8rc*", "karma.conf.*",
+COVERAGE_CONFIG_GLOBS = ["package.json", "jest.config.*", "vitest.config.*", "vite.config.*", ".nycrc*", ".c8rc*", "karma.conf.*",
                          "codecov.yml", ".codecov.yml"]
 
 # 三项声明：写成「无」才算没有；找不到当未声明
@@ -131,11 +132,14 @@ TEST_CASE_RE = re.compile(
 
 # 测试运行器的专用配置：新增、改动、删除、改名都判 manual
 RUNNER_CONFIG_GLOBS = [
-    "pytest.ini", "conftest.py", ".coveragerc", "noxfile.py", "jest.config.*", "vitest.config.*", "vitest.workspace.*",
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "conftest.py", ".coveragerc", "noxfile.py", "jest.config.*", "vitest.config.*", "vitest.workspace.*",
     "playwright.config.*", "karma.conf.*", "cypress.config.*", "ava.config.*", ".mocharc*", ".nycrc*", ".c8rc*",
     "codecov.yml", ".codecov.yml",
 ]
-# 通用配置文件只看测试相关的部分：这几个看 [tool.pytest…] [tool.coverage…] [pytest] [tool:pytest] [coverage:…] [testenv…] [tox…] 节
+# vite.config.* 里可以写 vitest 的 test 段：新旧任一版有 test 段、文件又改了，整文件算测试运行器配置（不解析 JS）
+VITE_CONFIG_GLOBS = ["vite.config.*"]
+_VITE_TEST_RE = re.compile(r"(?<![\w.$])test\s*:")
+# 通用配置文件只看测试相关的部分：pyproject.toml 用 tomllib 比 tool.pytest / tool.coverage / tool.tox 的值；这几个看 [tool.pytest…] [tool.coverage…] [pytest] [tool:pytest] [coverage:…] [testenv…] [tox…] 节
 SECTIONED_CONFIG_GLOBS = ["pyproject.toml", "setup.cfg", "tox.ini"]
 _RUNNER_SECTION_RE = re.compile(r"^\s*\[\s*(?:tool\.pytest|tool\.coverage|tool:pytest|pytest\b|coverage\b|coverage:|"
                                 r"testenv|tox\b|tool\.tox)[^\]]*\]", re.IGNORECASE)
@@ -160,6 +164,34 @@ _PY_MODULE_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\s+-m\s+\S+")
 
 def count_test_cases(text: str) -> int:
     return sum(len(TEST_CASE_RE.findall(line)) for line in code_lines(text))
+
+
+# 有名字的测试用例：Python def test*、Go func Test* / Benchmark* / Fuzz* / Example*、JS it / test / specify('名字')
+_TEST_NAME_RES = (
+    (re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\("), 1),
+    (re.compile(r"^\s*func\s+(?:\(\s*\w+\s+\*?\w+\s*\)\s*)?((?:Test|Benchmark|Fuzz|Example)\w*)\s*\("), 1),
+    (re.compile(r"(?<![\w.$])(?:it|test|specify)\s*\(\s*(['\"\x60])(.*?)\1"), 2),
+)
+
+
+def test_names(text: str) -> collections.Counter:
+    names: collections.Counter = collections.Counter()
+    for line in code_lines(text):
+        for rx, group in _TEST_NAME_RES:
+            for m in rx.finditer(line):
+                names[m.group(group)] += 1
+    return names
+
+
+def pyproject_runner_part(text: str) -> str | None:
+    """pyproject.toml 里 tool.pytest / tool.coverage / tool.tox 的值；解析不了返回 None（当作改了）。"""
+    try:
+        data = tomllib.loads(text) if text.strip() else {}
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    return json.dumps({k: tool[k] for k in ("pytest", "coverage", "tox") if k in tool}, sort_keys=True, default=str,
+                      ensure_ascii=False)
 
 
 def runner_sections(text: str) -> str:
@@ -190,6 +222,12 @@ def runner_config_changed(old: str | None, new: str | None, old_text: str | None
     paths = [p for p in (old, new) if p]
     if any(matches_any(p, RUNNER_CONFIG_GLOBS) for p in paths):
         return old != new or (old_text or "") != (new_text or "")
+    if any(matches_any(p, VITE_CONFIG_GLOBS) for p in paths):
+        changed = old != new or (old_text or "") != (new_text or "")
+        return changed and bool(_VITE_TEST_RE.search(old_text or "") or _VITE_TEST_RE.search(new_text or ""))
+    if any(_basename(p) == "pyproject.toml" for p in paths):
+        a, b = pyproject_runner_part(old_text or ""), pyproject_runner_part(new_text or "")
+        return a is None or b is None or a != b
     if any(matches_any(p, SECTIONED_CONFIG_GLOBS) for p in paths):
         return runner_sections(old_text or "") != runner_sections(new_text or "")
     if any(_basename(p) == "package.json" for p in paths):
@@ -533,6 +571,7 @@ def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> tuple
     out: list[dict] = []
     moved: list[str] = []
     runner_cfg: list[str] = []
+    renamed: list[str] = []
     for status, old, new in changes:
         # 已上线的迁移（base 里已有）被改、删、挪走
         if old and matches_any(old, migrations) and status in ("M", "D", "R"):
@@ -568,6 +607,11 @@ def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> tuple
             a, b = count_test_cases(old_text), count_test_cases(new_text)
             if b < a:
                 out.append(_weak(new, "test_case_removed", f"测试函数 / 用例 {a} → {b}"))
+            else:
+                # 数没少、但有名字消失：多半是改名，不算削弱，判 manual 让人看一眼
+                gone = sorted((test_names(old_text) - test_names(new_text)).elements())
+                if gone:
+                    renamed.append(f"{new}（{_clip('、'.join(gone), 60)}）")
 
         # 测试运行器配置：新增、改动、删除一律判 manual（pyproject / setup.cfg / tox.ini 只看测试相关的节，package.json 只看测试相关的键）
         cfg_path = new or old
@@ -598,6 +642,8 @@ def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> tuple
     reasons = []
     if moved:
         reasons.append(f"已有测试文件挪了目录：{_shorten(moved)}")
+    if renamed:
+        reasons.append(f"已有测试用例改名或消失：{_shorten(renamed)}")
     if runner_cfg:
         reasons.append(f"改了测试运行器配置：{_shorten(runner_cfg)}")
     return out, reasons
