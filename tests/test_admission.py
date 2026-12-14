@@ -35,6 +35,9 @@ SKIP_XIT = "x" + "it("
 SKIP_GO = "t." + SK.capitalize() + "(\"flaky\")"
 ONLY_JS = "it." + "on" + "ly"
 
+# 被检查仓的目标分支和默认分支都是 main（analyze 不给默认分支名算没判完）
+MAIN = {"base_ref": "main", "default_branch": "main"}
+
 GOOD_BODY = "## 目标\n\n改文档。\n\n风险档：无\n迁移：无\n新环境变量：无\n"
 
 PY_TEST = """import pytest
@@ -96,7 +99,7 @@ class RepoCase(unittest.TestCase):
 
     def judge(self, body: str | None = GOOD_BODY, base: str | None = None):
         head = self.repo.commit("head")
-        return adm.analyze(base or self.base, head, body, cwd=str(self.repo.path))
+        return adm.analyze(base or self.base, head, body, cwd=str(self.repo.path), **MAIN)
 
     def kinds(self, result) -> list[str]:
         return sorted(w["kind"] for w in result["weakening"])
@@ -442,7 +445,7 @@ class TierTest(RepoCase):
 class ErrorFlowTest(RepoCase):
     def test_unreachable_base_is_manual_and_not_green(self):
         head = self.repo.commit("head")
-        result, rc = adm.analyze("1" * 40, head, GOOD_BODY, cwd=str(self.repo.path))
+        result, rc = adm.analyze("1" * 40, head, GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual((result["tier"], result["complete"], rc), ("manual", False, 2))
         self.assertIn("取不到", result["reasons"][0])
 
@@ -451,25 +454,25 @@ class ErrorFlowTest(RepoCase):
         head = self.repo.commit("head")
         clone = self.tmp / "shallow"
         subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{self.repo.path}", str(clone)], check=True)
-        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(clone))
+        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(clone), **MAIN)
         self.assertEqual((result["tier"], rc), ("manual", 2))
         self.assertIn("浅克隆", result["reasons"][0])
 
     def test_git_diff_failure_is_manual(self):
         head = self.repo.commit("head")
         with mock.patch.object(adm, "name_status", side_effect=adm.AdmissionError("git diff 失败")):
-            result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path))
+            result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual((result["tier"], result["complete"], rc), ("manual", False, 2))
 
     def test_unexpected_exception_is_manual(self):
         head = self.repo.commit("head")
         with mock.patch.object(adm, "find_weakening", side_effect=RuntimeError("boom")):
-            result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path))
+            result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual((result["tier"], rc), ("manual", 2))
         self.assertIn("RuntimeError", result["reasons"][0])
 
     def test_option_like_revision_is_rejected(self):
-        result, rc = adm.analyze("--output=/tmp/x", "HEAD", GOOD_BODY, cwd=str(self.repo.path))
+        result, rc = adm.analyze("--output=/tmp/x", "HEAD", GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual(rc, 2)
 
 
@@ -486,6 +489,7 @@ class CliTest(RepoCase):
         body = self.tmp / "body.md"
         body.write_text(GOOD_BODY)
         p = self.run_cli("analyze", "--base", self.base, "--head", head, "--pr-body-file", str(body), "--out", str(out),
+                         "--base-ref", "main", "--default-branch", "main",
                          "--summary", env={"GITHUB_STEP_SUMMARY": str(summary)})
         self.assertEqual(p.returncode, 1, p.stderr)
         data = json.loads(out.read_text())
@@ -497,7 +501,8 @@ class CliTest(RepoCase):
     def test_analyze_reads_pr_body_from_env(self):
         self.repo.write("README.md", "v2\n")
         head = self.repo.commit("head")
-        p = self.run_cli("analyze", "--base", self.base, "--head", head, env={"PR_BODY": GOOD_BODY})
+        p = self.run_cli("analyze", "--base", self.base, "--head", head,
+                         env={"PR_BODY": GOOD_BODY, "BASE_REF": "main", "DEFAULT_BRANCH": "main"})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["tier"], "auto")
 
@@ -854,7 +859,7 @@ class MissingObjectTest(RepoCase):
         with self.assertRaises(adm.AdmissionError):
             adm.read_file(self.base, "tests/test_math.py", cwd=str(self.repo.path))
         self.assertIsNone(adm.read_file(self.base, "no/such/file.py", cwd=str(self.repo.path)))
-        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path))
+        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual((result["tier"], result["complete"], rc), ("manual", False, 2))
 
     def test_odd_paths_read_literally(self):
@@ -904,9 +909,51 @@ class BaseAdvancedTest(RepoCase):
         self.repo.run("checkout", "-q", "main")
         self.repo.rm("tests/test_math.py")
         main_tip = self.repo.commit("main moved on")
-        result, rc = adm.analyze(main_tip, head, GOOD_BODY, cwd=str(self.repo.path))
+        result, rc = adm.analyze(main_tip, head, GOOD_BODY, cwd=str(self.repo.path), **MAIN)
         self.assertEqual((result["weakening"], result["tier"], rc, result["changed_files"]), ([], "auto", 0, 1))
         self.assertEqual(result["merge_base"], self.base)
+
+
+# ---------------------------------------------------------------- 复审：子目录里跑、默认分支名必给
+
+class RepoDirTest(RepoCase):
+    def test_running_from_subdirectory_still_reads_files(self):
+        self.repo.write("tests/test_math.py", PY_TEST.replace("    assert 2 + 2 == 4\n", ""))
+        head = self.repo.commit("head")
+        sub = self.repo.path / "src"
+        self.assertEqual(adm.read_file(self.base, "src/app.py", cwd=str(sub)), "TIMEOUT = 30\n")
+        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(sub), **MAIN)
+        self.assertEqual((result["tier"], rc), ("manual", 1))
+        self.assertEqual(self.kinds(result), ["test_modified_assertion_removed"])
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "PR_", "BASE_", "DEFAULT_"))}
+        p = subprocess.run([sys.executable, "-I", str(SCRIPT), "analyze", "--repo-dir", str(sub), "--base", self.base,
+                            "--head", head, "--base-ref", "main", "--default-branch", "main"],
+                           cwd=self.tmp, capture_output=True, text=True, env={**clean_env, "PR_BODY": GOOD_BODY})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertTrue(json.loads(p.stdout)["weakens_tests"])
+
+
+class DefaultBranchRequiredTest(RepoCase):
+    def test_missing_default_branch_is_incomplete(self):
+        self.repo.write("README.md", "v2\n")
+        head = self.repo.commit("head")
+        for default in (None, ""):
+            with self.subTest(default=default):
+                result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), base_ref="main",
+                                         default_branch=default)
+                self.assertEqual((result["tier"], result["complete"], rc), ("manual", False, 2))
+                self.assertIn("没给默认分支名", result["reasons"][0])
+
+    def test_cli_without_default_branch_exits_2(self):
+        self.repo.write("README.md", "v2\n")
+        head = self.repo.commit("head")
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "PR_", "BASE_", "DEFAULT_"))}
+        p = subprocess.run([sys.executable, "-I", str(SCRIPT), "analyze", "--repo-dir", str(self.repo.path),
+                            "--base", self.base, "--head", head, "--base-ref", "main"],
+                           cwd=self.tmp, capture_output=True, text=True,
+                           env={**clean_env, "PR_BODY": GOOD_BODY, "DEFAULT_BRANCH": ""})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertFalse(json.loads(p.stdout)["complete"])
 
 
 if __name__ == "__main__":

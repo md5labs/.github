@@ -6,7 +6,7 @@
 # 只在 PR 上跑（别的事件整个 job 跳过）。每次运行：
 #   - 比 PR 的 base 和 head（按 merge-base 算净改动），结果写进 job summary，JSON 传成 artifact「admission」；
 #   - 把判定写成 head 提交上的 commit status（context「admission」，description 开头 auto / manual；削弱测试或没判完是 failure），
-#     推进器按合并的那个提交核对它，不只看标签；
+#     和标签、artifact 一样只是提示（见下）；
 #   - 维护 PR 标签：deploy:auto / deploy:manual，削弱测试另加 weakens-tests；标签不存在先建；打标签前重新取 PR，
 #     head 已经不是这次判定的提交就不动标签；判定不是 auto 时先摘 deploy:auto；同一个 PR 的运行由 job 级 concurrency 排队
 #     （新运行进来时还在排队的旧运行被取消，已经在跑的会跑完）；

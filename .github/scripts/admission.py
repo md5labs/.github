@@ -477,7 +477,8 @@ def merge_base(base: str, head: str, cwd=None) -> str:
 def read_file(rev: str, path: str, cwd=None) -> str | None:
     """rev 里 path 的内容；树里没有这个路径返回 None，二进制、子模块当空文本。
     树里有、内容却读不到（partial clone 取不到、对象库坏了）抛 AdmissionError，不能当「文件不存在」。"""
-    out = git("--literal-pathspecs", "ls-tree", "-z", rev, "--", path, cwd=cwd)
+    # --full-tree：path 是相对仓根的路径，不在仓根（--repo-dir 指到子目录）跑也一样
+    out = git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", rev, "--", path, cwd=cwd)
     entry = next((e for e in out.split(b"\0") if e.partition(b"\t")[2].decode("utf-8", "surrogateescape") == path), None)
     if entry is None:
         return None
@@ -683,15 +684,17 @@ def _clip(s: str, n: int = 80) -> str:
 
 def analyze(base: str, head: str, pr_body: str | None, cwd=None, *, base_ref: str | None = None,
             default_branch: str | None = None) -> tuple[dict, int]:
-    """base_ref / default_branch：PR 的目标分支名和仓的默认分支名。给了 default_branch 时，base_ref 必须等于它，
-    否则判 manual（PR 先合进别的分支、再由那个分支合进主干时，这里看到的净改动不是最终进主干的改动）。"""
+    """base_ref / default_branch：PR 的目标分支名和仓的默认分支名。default_branch 必须给（不给算没判完）；
+    base_ref 不等于它判 manual（PR 先合进别的分支、再由那个分支合进主干时，这里看到的净改动不是最终进主干的改动）。"""
     result: dict = {"tier": "manual", "reasons": [], "weakens_tests": False, "weakening": [], "complete": False,
                     "base": base, "head": head, "base_ref": base_ref, "default_branch": default_branch,
                     "merge_base": None, "changed_files": 0}
     reasons: list[str] = result["reasons"]
-    if default_branch is not None and base_ref != default_branch:
-        reasons.append(f"PR 的目标分支（{base_ref or '没给'}）不是默认分支（{default_branch}），按人工部署")
     try:
+        if not default_branch:
+            raise AdmissionError("没给默认分支名（--default-branch 或环境变量 DEFAULT_BRANCH），核不了 PR 的目标分支")
+        if base_ref != default_branch:
+            reasons.append(f"PR 的目标分支（{base_ref or '没给'}）不是默认分支（{default_branch}），按人工部署")
         base_c = resolve_commit(base, "base", cwd)
         head_c = resolve_commit(head, "head", cwd)
         mb = merge_base(base_c, head_c, cwd)
@@ -912,7 +915,8 @@ STATUS_CONTEXT = "admission"
 
 def status_for(result: dict | None) -> tuple[str, str]:
     """绑定 head 提交的 commit status：(state, description)。削弱测试或没判完是 failure，其余 success；
-    description 开头是 auto / manual，推进器按合并的那个提交核对它，不只看标签。"""
+    description 开头是 auto / manual。只是 PR 上的提示：PR 自带的工作流能伪造同名 status，部署前的最终判定由推进器
+    在可信环境里自己重跑 analyze（见 README「消费方」一节）。"""
     if not result:
         return "failure", "manual incomplete"
     tier = "auto" if result.get("tier") == "auto" and result.get("complete") else "manual"
@@ -981,7 +985,7 @@ def main(argv=None) -> int:
     a.add_argument("--head", required=True, help="head 提交")
     a.add_argument("--pr-body-file", help="PR 描述文本文件；不给就读环境变量 PR_BODY，都没有当未声明")
     a.add_argument("--base-ref", help="PR 的目标分支名（不给就读环境变量 BASE_REF）")
-    a.add_argument("--default-branch", help="仓的默认分支名（不给就读环境变量 DEFAULT_BRANCH）；给了就要求 base-ref 等于它")
+    a.add_argument("--default-branch", help="仓的默认分支名（不给就读环境变量 DEFAULT_BRANCH；都没有算没判完）；base-ref 要等于它")
     a.add_argument("--repo-dir", help="被检查仓的目录（完整克隆，不能是浅克隆或 blob:none）；不给就用当前目录")
     a.add_argument("--out", help="JSON 另写一份到这个文件")
     a.add_argument("--summary", action="store_true", help="写 job summary 和 annotation（在 Actions 里用）")

@@ -74,15 +74,15 @@ PR 上的 status、标签、artifact **都不能当部署依据**：`pull_reques
 部署前的最终判定，推进器必须在可信环境里自己做：
 
 1. 用默认分支上的代码（或钉死的本仓提交）里的 `admission.py`，不跑 PR 里的任何工作流、脚本；
-2. 被检查仓用完整克隆（不能是浅克隆或 `--filter=blob:none`）；
-3. 对合并提交重跑 `analyze`：`--base` 是合并前的默认分支提交（合并提交的第一个父提交），`--head` 是合并提交（squash 合并同样），`--base-ref` / `--default-branch` 都写默认分支名，PR 描述取合并时的那版；
+2. 被检查仓用完整克隆（不能是浅克隆或 `--filter=blob:none`），`--repo-dir` 指仓根或仓里任一子目录都行；
+3. 对要部署的提交重跑 `analyze`：`--base` 是上次已部署的提交（推进器自己记录的生产版本；首次接入时用这次推送前的默认分支提交，即 push 事件的 `before`），`--head` 是要部署的默认分支提交，这样 squash、merge、rebase 三种合并方式都覆盖；`--base-ref` / `--default-branch` 都写默认分支名（`--default-branch` 必须给，不给算没判完）；`--pr-body-file` 用这批 PR 合并时的描述，多个 PR 一起部署时每个描述各跑一遍，任一次不是 auto 就人工部署；
 4. 只认 `tier == "auto"`、`complete == true`、`weakens_tests == false`、退出码 0；另外核 PR 的目标分支就是默认分支（JSON 里的 `base_ref` 等于 `default_branch`；目标分支不是默认分支的 PR 一律判 manual）。
 
 ```sh
 git -C /path/to/repo fetch origin
 python3 -I /path/to/trusted/admission.py analyze \
   --repo-dir /path/to/repo \
-  --base <合并前的默认分支提交> --head <合并提交> \
+  --base <上次已部署的提交> --head <要部署的默认分支提交> \
   --base-ref main --default-branch main \
   --pr-body-file pr-body.md --out admission.json
 ```
