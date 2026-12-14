@@ -1,0 +1,150 @@
+# 自动部署准入（md5labs 各仓共用的可复用工作流）。
+# PR 合并后能不能自动部署，由机器从 diff 判定、不靠作者自报；「干活的不能改判它的东西」：PR 改动或删除已有测试、跳过测试、
+# 降低阈值、改已上线的迁移，判削弱测试，不准自动合并也不准自动部署。判断逻辑在同仓 .github/scripts/admission.py
+# （只用标准库，测试在 tests/test_admission.py），按本工作流自己的提交（job.workflow_sha）取，不读被检查仓里的同名文件。
+#
+# 只在 PR 上跑（别的事件整个 job 跳过）。每次运行：
+#   - 比 PR 的 base 和 head（按 merge-base 算净改动），结果写进 job summary，JSON 传成 artifact「admission」；
+#   - 把判定写成 head 提交上的 commit status（context「admission」，description 开头 auto / manual；削弱测试或没判完是 failure），
+#     和标签、artifact 一样只是提示（见下）；
+#   - 维护 PR 标签：deploy:auto / deploy:manual，削弱测试另加 weakens-tests；标签不存在先建；打标签前重新取 PR，
+#     head 已经不是这次判定的提交就不动标签；判定不是 auto 时先摘 deploy:auto；同一个 PR 的运行由 job 级 concurrency 排队
+#     （新运行进来时还在排队的旧运行被取消，已经在跑的会跑完）；
+# 这些 status、标签、artifact 都只是 PR 上的提示：PR 自带的工作流能改掉调用文件、伪造同名 status。部署前的最终判定由推进器
+# 在可信环境（默认分支上的代码）对合并提交自己重跑 admission.py analyze，见 README「消费方」一节；
+#   - 削弱测试、或没判完（git 出错、base 取不到、策略文件写错）时 job 红；deploy:manual 本身不红。
+# 判 manual 的理由：碰了高风险路径（计费 / 支付 / 权限 / 删除等）、部署相关文件、新增迁移、削弱测试、已有测试挪目录、
+# 测试运行器配置有改动、准入策略本身被改、
+# 仓设了 manual_only、PR 描述里三项声明找不到、风险档为高、迁移或新环境变量不是「无」。
+# 准入策略读 PR base 提交里的 .github/deploy-policy.yml（没有就用脚本里的默认值），PR 改不了判它自己的规则。
+#
+# 各仓的调用文件写法（例子见同仓 README）：
+#   on: pull_request（types 带 edited：三项声明在 PR 描述里，改描述要重跑）
+#   jobs.admission.permissions: contents: read、pull-requests: write（打标签）、statuses: write（写 commit status）
+#   （调用方给多少，本工作流最多用多少）
+#   jobs.admission.uses: md5labs/.github/.github/workflows/admission.yml@<提交 SHA>
+#   with.runs-on: 和该仓 CI 一样的 runner 标签（JSON 字符串）
+# 检查名是「admission / admission」。这项检查要不要进该仓的 gate，由各仓自己定。
+# 从 fork 来的 PR 拿不到写权限，打标签那步会红（md5labs 各仓不收 fork PR）。
+name: admission
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
+        type: string
+        default: '"ubuntu-latest"'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  admission:
+    name: admission
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    # 同一个 PR 的运行排队：新运行进来时取消还在排队的旧运行（已在跑的会跑完），旧判定后写的标签靠 publish 的 head 校验挡住；
+    # 组名和调用方的 workflow 级组错开，避免互等
+    concurrency:
+      group: admission-job-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write # 建标签、给 PR 加减 deploy:auto / deploy:manual / weakens-tests
+      statuses: write # 把判定写成 head 提交上的 commit status（context admission）
+    steps:
+      # 完整检出（不用 blob:none、不带令牌）：base 的文件内容和准入策略都要在本地读，不向远端补取。
+      # 检出到单独的子目录：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: admission-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .admission-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/admission-tool" "$RUNNER_TEMP/admission"
+          mv .admission-tool/.github/scripts "$RUNNER_TEMP/admission-tool"
+          rm -rf .admission-tool
+          [ -f "$RUNNER_TEMP/admission-tool/admission.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/admission.py"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/admission"
+          echo "ADMISSION_TOOL=$RUNNER_TEMP/admission-tool/admission.py" >> "$GITHUB_ENV"
+
+      # 退出码不在这里判：先把 summary、artifact、标签都弄好，最后一步再按退出码定红绿
+      - name: 判定准入
+        id: judge
+        working-directory: admission-src
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set +e
+          python3 -I "$ADMISSION_TOOL" analyze --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --out "$RUNNER_TEMP/admission/admission.json" --summary
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: admission
+          path: ${{ runner.temp }}/admission/admission.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      # 判定不是 auto 就先摘 deploy:auto，再写绑定 head 提交的 commit status，再打标签；打标签前重新取 PR，
+      # head 已经变了就不动标签（留给新提交那次运行）。前面的步骤失败、判定没跑（结果文件不在）时照样跑：摘 auto、写 failure。
+      # 连检查脚本都没取到时只能用 curl 摘 deploy:auto，然后判红。
+      - name: 写 commit status、维护 PR 标签（deploy:auto / deploy:manual / weakens-tests）
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMISSION_TOOL:-}" ] || [ ! -f "$ADMISSION_TOOL" ]; then
+            echo "::error title=admission::检查脚本没取到，判定没做；摘掉 deploy:auto 后判红"
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/deploy%3Aauto") || code=000
+            case "$code" in
+              200|404) ;;
+              *) echo "::error title=admission::摘 deploy:auto 失败（HTTP $code）" ;;
+            esac
+            exit 1
+          fi
+          python3 -I "$ADMISSION_TOOL" publish --result "$RUNNER_TEMP/admission/admission.json"
+
+      - name: 结论（削弱测试或没判完则红）
+        if: always()
+        env:
+          RC: ${{ steps.judge.outputs.rc }}
+        run: |
+          case "$RC" in
+            0) echo "准入判定完成，没有削弱测试。" ;;
+            1) echo "::error title=admission::PR 削弱了测试（见 summary），不准自动合并、不准自动部署"; exit 1 ;;
+            *) echo "::error title=admission::准入判定没做完（退出码 ${RC:-无}），按人工部署处理"; exit 1 ;;
+          esac

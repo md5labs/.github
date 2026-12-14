@@ -1,0 +1,20 @@
+# 自动部署准入策略（admission.yml 读 PR base 提交里的这个文件；没有这个文件就全用默认值）。
+# 写了的键整个替换默认值，没写的键用默认值；默认值和路径匹配规则见 .github/scripts/admission.py 的 DEFAULT_POLICY。
+# 只支持这几种写法：「键: true/false」「键: [a, "b"]」「键:」下一行起「  - 值」；以 * 开头的值要加引号。
+#
+# 本仓（md5labs/.github）放的是各仓共用的工作流和脚本，改了就影响所有调用方，不做自动部署。
+manual_only: true
+
+# 各仓按需加，例如：
+# high_risk_globs:
+#   - "*billing*"
+#   - "*payment*"
+#   - "src/auth/**"
+# migration_globs: [migrations, alembic]
+# deploy_globs:
+#   - "deploy*"
+#   - "k8s"
+#   - "Caddyfile*"
+#   - ".env*"
+#   - ".github/workflows/**"
+# test_globs: [tests, "test_*.py", "*.test.*"]

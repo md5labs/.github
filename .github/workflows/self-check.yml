@@ -1,0 +1,32 @@
+# 本仓自测：PR 上用本仓自己（同一提交）的 admission.yml 和 security.yml 跑一遍。
+# 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
+name: self-check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  admission:
+    permissions:
+      contents: read
+      pull-requests: write # admission 要给 PR 打准入标签
+      statuses: write # admission 要把判定写成 head 提交的 commit status
+    uses: ./.github/workflows/admission.yml
+    with:
+      runs-on: '"ubuntu-latest"'
+
+  security:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+    with:
+      runs-on: '"ubuntu-latest"'
+      summary-detail: false
