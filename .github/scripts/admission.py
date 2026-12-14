@@ -139,7 +139,7 @@ RUNNER_CONFIG_GLOBS = [
 # vite.config.* 里可以写 vitest 的 test 段：新旧任一版有 test 段、文件又改了，整文件算测试运行器配置（不解析 JS）
 VITE_CONFIG_GLOBS = ["vite.config.*"]
 _VITE_TEST_RE = re.compile(r"(?<![\w.$])test\s*:")
-# 通用配置文件只看测试相关的部分：pyproject.toml 用 tomllib 比 tool.pytest / tool.coverage / tool.tox 的值；这几个看 [tool.pytest…] [tool.coverage…] [pytest] [tool:pytest] [coverage:…] [testenv…] [tox…] 节
+# 通用配置文件只看测试相关的部分：pyproject.toml 既比下面这些节的原文、又用 tomllib 比 tool.pytest* / tool.coverage* / tool.tox* 的值，任一有变就算；这几个看 [tool.pytest…] [tool.coverage…] [pytest] [tool:pytest] [coverage:…] [testenv…] [tox…] 节
 SECTIONED_CONFIG_GLOBS = ["pyproject.toml", "setup.cfg", "tox.ini"]
 _RUNNER_SECTION_RE = re.compile(r"^\s*\[\s*(?:tool\.pytest|tool\.coverage|tool:pytest|pytest\b|coverage\b|coverage:|"
                                 r"testenv|tox\b|tool\.tox)[^\]]*\]", re.IGNORECASE)
@@ -184,14 +184,14 @@ def test_names(text: str) -> collections.Counter:
 
 
 def pyproject_runner_part(text: str) -> str | None:
-    """pyproject.toml 里 tool.pytest / tool.coverage / tool.tox 的值；解析不了返回 None（当作改了）。"""
+    """pyproject.toml 里 tool.* 下以 pytest / coverage / tox 开头的键（含 tool.pytest_env 这类）的值；解析不了返回 None（当作改了）。"""
     try:
         data = tomllib.loads(text) if text.strip() else {}
     except (tomllib.TOMLDecodeError, ValueError):
         return None
     tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
-    return json.dumps({k: tool[k] for k in ("pytest", "coverage", "tox") if k in tool}, sort_keys=True, default=str,
-                      ensure_ascii=False)
+    part = {k: v for k, v in tool.items() if re.match(r"(?:pytest|coverage|tox)", str(k), re.IGNORECASE)}
+    return json.dumps(part, sort_keys=True, default=str, ensure_ascii=False)
 
 
 def runner_sections(text: str) -> str:
@@ -226,6 +226,9 @@ def runner_config_changed(old: str | None, new: str | None, old_text: str | None
         changed = old != new or (old_text or "") != (new_text or "")
         return changed and bool(_VITE_TEST_RE.search(old_text or "") or _VITE_TEST_RE.search(new_text or ""))
     if any(_basename(p) == "pyproject.toml" for p in paths):
+        # 两种比法取「或」：测试相关节的原文有变动，或 tomllib 解析出的值有变动（解析不了也算）
+        if runner_sections(old_text or "") != runner_sections(new_text or ""):
+            return True
         a, b = pyproject_runner_part(old_text or ""), pyproject_runner_part(new_text or "")
         return a is None or b is None or a != b
     if any(matches_any(p, SECTIONED_CONFIG_GLOBS) for p in paths):

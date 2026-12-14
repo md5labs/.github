@@ -41,7 +41,7 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 - 削弱测试（见下表）；
 - 已有测试文件挪了目录（同目录改名、扩展名和文件名规则都没变的不算）；
 - 已有测试文件里有测试用例的名字消失、但用例数没少（多半是改名：Python `def test_*`、Go `func Test*`、JS `it` / `test` / `specify('名字')`）；
-- 测试运行器配置有新增、改动或删除：pytest.ini、.pytest.ini、pytest.toml、.pytest.toml、conftest.py、jest / vitest / playwright / mocha / karma 等的配置文件、.coveragerc 等整文件算；vite.config.* 新旧任一版有 `test:` 段就整文件算；pyproject.toml 用 tomllib 比 `tool.pytest` / `tool.coverage` / `tool.tox` 的值（解析不了当改了），setup.cfg / tox.ini 只看 pytest、coverage、tox 的节，package.json 只看 jest / vitest / mocha 等键和名字带 test / spec / e2e 的 scripts；
+- 测试运行器配置有新增、改动或删除：pytest.ini、.pytest.ini、pytest.toml、.pytest.toml、conftest.py、jest / vitest / playwright / mocha / karma 等的配置文件、.coveragerc 等整文件算；vite.config.* 新旧任一版有 `test:` 段就整文件算；pyproject.toml 既比 pytest、coverage、tox 相关节的原文，又用 tomllib 比 `tool.*` 下以 pytest / coverage / tox 开头的键（含 `tool.pytest_env` 这类）的值，任一有变就算（解析不了当改了），setup.cfg / tox.ini 只看 pytest、coverage、tox 的节，package.json 只看 jest / vitest / mocha 等键和名字带 test / spec / e2e 的 scripts；
 - 改了准入策略 `.github/deploy-policy.yml` 本身，或该仓策略里 `manual_only: true`；
 - PR 描述里「风险档 / 迁移 / 新环境变量」三项有一项不是「无」，或找不到（当未声明）。认得 `风险档：无`、`- **迁移**: 无`、表格 `| 新环境变量 | 无 |`、标题下一行写「无」等写法，HTML 注释里的不算；
 - 没判完：git 出错、base 在本地取不到（浅克隆）、策略文件写错。此时 job 红，不报绿。

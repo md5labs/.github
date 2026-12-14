@@ -718,10 +718,16 @@ class Round2Test(RepoCase):
         self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.coverage.run]\nsource = ['src/core']\n")
         result, _ = self.judge(base=base)
         self.assertIn("改了测试运行器配置：pyproject.toml", "\n".join(result["reasons"]))
-        # 只改格式（值不变）不算
-        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.coverage.run]\nsource = [ \"src\" ]\n")
+
+    def test_pyproject_prefixed_tool_tables_are_runner_config(self):
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.pytest_env]\nAPP_MODE = 'test'\n")
+        base = self.repo.commit("pyproject")
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\n\n[tool.pytest_env]\nAPP_MODE = 'prod'\n")
         result, _ = self.judge(base=base)
-        self.assertEqual(result["tier"], "auto")
+        self.assertIn("改了测试运行器配置：pyproject.toml", "\n".join(result["reasons"]))
+        # tomllib 侧单独也认前缀键（节标题写成别的样子、原文比较漏掉时兜底）
+        self.assertNotEqual(adm.pyproject_runner_part("[tool]\ncoverage_conditional_plugin = {a = 1}\n"),
+                            adm.pyproject_runner_part("[tool]\ncoverage_conditional_plugin = {a = 2}\n"))
 
     def test_unparsable_pyproject_is_manual(self):
         self.repo.write("pyproject.toml", "[project]\nname = 'x'\n")
