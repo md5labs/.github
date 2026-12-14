@@ -8,7 +8,10 @@
 #   - 把判定写成 head 提交上的 commit status（context「admission」，description 开头 auto / manual；削弱测试或没判完是 failure），
 #     推进器按合并的那个提交核对它，不只看标签；
 #   - 维护 PR 标签：deploy:auto / deploy:manual，削弱测试另加 weakens-tests；标签不存在先建；打标签前重新取 PR，
-#     head 已经不是这次判定的提交就不动标签；同一个 PR 的旧运行由 job 级 concurrency 取消；
+#     head 已经不是这次判定的提交就不动标签；判定不是 auto 时先摘 deploy:auto；同一个 PR 的运行由 job 级 concurrency 排队
+#     （新运行进来时还在排队的旧运行被取消，已经在跑的会跑完）；
+# 这些 status、标签、artifact 都只是 PR 上的提示：PR 自带的工作流能改掉调用文件、伪造同名 status。部署前的最终判定由推进器
+# 在可信环境（默认分支上的代码）对合并提交自己重跑 admission.py analyze，见 README「消费方」一节；
 #   - 削弱测试、或没判完（git 出错、base 取不到、策略文件写错）时 job 红；deploy:manual 本身不红。
 # 判 manual 的理由：碰了高风险路径（计费 / 支付 / 权限 / 删除等）、部署相关文件、新增迁移、削弱测试、已有测试挪目录、
 # 测试运行器配置有改动、准入策略本身被改、
@@ -46,7 +49,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 10
-    # 同一个 PR 只留最新一次运行，旧的取消，免得旧判定后写的标签盖掉新判定（组名和调用方的 workflow 级组错开，避免互等）
+    # 同一个 PR 的运行排队：新运行进来时取消还在排队的旧运行（已在跑的会跑完），旧判定后写的标签靠 publish 的 head 校验挡住；
+    # 组名和调用方的 workflow 级组错开，避免互等
     concurrency:
       group: admission-job-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -94,6 +98,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set +e
           python3 -I "$ADMISSION_TOOL" analyze --base "$BASE_SHA" --head "$HEAD_SHA" \
@@ -108,14 +114,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      # 先写绑定 head 提交的 commit status，再打标签；打标签前重新取 PR，head 已经变了就不动标签（留给新提交那次运行）
+      # 判定不是 auto 就先摘 deploy:auto，再写绑定 head 提交的 commit status，再打标签；打标签前重新取 PR，
+      # head 已经变了就不动标签（留给新提交那次运行）。前面的步骤失败、判定没跑（结果文件不在）时照样跑：摘 auto、写 failure。
+      # 连检查脚本都没取到时只能用 curl 摘 deploy:auto，然后判红。
       - name: 写 commit status、维护 PR 标签（deploy:auto / deploy:manual / weakens-tests）
-        if: always() && steps.judge.outcome != 'skipped'
+        if: always()
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I "$ADMISSION_TOOL" publish --result "$RUNNER_TEMP/admission/admission.json"
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMISSION_TOOL:-}" ] || [ ! -f "$ADMISSION_TOOL" ]; then
+            echo "::error title=admission::检查脚本没取到，判定没做；摘掉 deploy:auto 后判红"
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/deploy%3Aauto") || code=000
+            case "$code" in
+              200|404) ;;
+              *) echo "::error title=admission::摘 deploy:auto 失败（HTTP $code）" ;;
+            esac
+            exit 1
+          fi
+          python3 -I "$ADMISSION_TOOL" publish --result "$RUNNER_TEMP/admission/admission.json"
 
       - name: 结论（削弱测试或没判完则红）
         if: always()

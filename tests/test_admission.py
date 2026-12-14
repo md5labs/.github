@@ -545,9 +545,17 @@ class LabelsTest(unittest.TestCase):
         now = adm.sync_labels(["deploy:manual"], repo="o/r", pr="7", token="t", api_url="https://api", call=api)
         self.assertEqual(now, ["deploy:manual"])
         methods = [(m, path) for m, path, _ in api.calls]
-        self.assertEqual(methods, [("GET", "/labels/deploy%3Amanual"), ("POST", "/labels"),
-                                   ("POST", "/issues/7/labels"), ("DELETE", "/issues/7/labels/deploy%3Aauto")])
-        self.assertEqual(api.calls[1][2]["name"], "deploy:manual")
+        # 先摘 deploy:auto，再建标签、加标签；加完返回里还带着 auto（并发）就再摘一次
+        self.assertEqual(methods, [("DELETE", "/issues/7/labels/deploy%3Aauto"), ("GET", "/labels/deploy%3Amanual"),
+                                   ("POST", "/labels"), ("POST", "/issues/7/labels"),
+                                   ("DELETE", "/issues/7/labels/deploy%3Aauto")])
+        self.assertEqual(api.calls[2][2]["name"], "deploy:manual")
+
+    def test_failed_auto_strip_stops_before_adding_labels(self):
+        api = FakeApi({("DELETE", "/issues/7/labels/deploy%3Aauto"): (500, None)})
+        with self.assertRaises(adm.AdmissionError):
+            adm.sync_labels(["deploy:manual"], repo="o/r", pr="7", token="t", api_url="https://api", call=api)
+        self.assertEqual(len(api.calls), 1)
 
     def test_label_api_failure_raises(self):
         api = FakeApi({("GET", "/labels/deploy%3Aauto"): (200, {}), ("POST", "/issues/7/labels"): (403, {"message": "no"})})
@@ -803,6 +811,102 @@ class Round2Test(RepoCase):
     def test_test_names(self):
         names = adm.test_names("def test_a():\n    pass\nfunc TestB(t *testing.T) {}\nit(\"c d\", f)\nspecify('e', f)\n")
         self.assertEqual(sorted(names), ["TestB", "c d", "e", "test_a"])
+
+
+# ---------------------------------------------------------------- 二审：目标分支、读不到的对象、先摘 auto、base 前进
+
+class BaseRefTest(RepoCase):
+    def test_non_default_base_branch_is_manual(self):
+        self.repo.write("README.md", "v2\n")
+        head = self.repo.commit("head")
+        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), base_ref="release",
+                                 default_branch="main")
+        self.assertEqual((result["tier"], rc, result["base_ref"]), ("manual", 0, "release"))
+        self.assertIn("不是默认分支（main）", result["reasons"][0])
+        result, _ = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), base_ref=None, default_branch="main")
+        self.assertEqual(result["tier"], "manual")
+        result, _ = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path), base_ref="main", default_branch="main")
+        self.assertEqual(result["tier"], "auto")
+
+    def test_cli_runs_outside_actions_with_repo_dir(self):
+        self.repo.write("README.md", "v2\n")
+        head = self.repo.commit("head")
+        body = self.tmp / "body.md"
+        body.write_text(GOOD_BODY)
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "PR_", "BASE_", "DEFAULT_"))}
+        args = [sys.executable, "-I", str(SCRIPT), "analyze", "--repo-dir", str(self.repo.path), "--base", self.base,
+                "--head", head, "--pr-body-file", str(body)]
+        p = subprocess.run(args + ["--base-ref", "main", "--default-branch", "main"], cwd=self.tmp, capture_output=True,
+                           text=True, env=clean_env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["tier"], "auto")
+        p = subprocess.run(args + ["--base-ref", "dev", "--default-branch", "main"], cwd=self.tmp, capture_output=True,
+                           text=True, env=clean_env)
+        self.assertEqual(json.loads(p.stdout)["tier"], "manual")
+
+
+class MissingObjectTest(RepoCase):
+    def test_missing_blob_is_incomplete_not_absent(self):
+        self.repo.write("tests/test_math.py", PY_TEST.replace("    assert 2 + 2 == 4\n", ""))
+        head = self.repo.commit("head")
+        blob = self.repo.run("rev-parse", f"{self.base}:tests/test_math.py")
+        (self.repo.path / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        with self.assertRaises(adm.AdmissionError):
+            adm.read_file(self.base, "tests/test_math.py", cwd=str(self.repo.path))
+        self.assertIsNone(adm.read_file(self.base, "no/such/file.py", cwd=str(self.repo.path)))
+        result, rc = adm.analyze(self.base, head, GOOD_BODY, cwd=str(self.repo.path))
+        self.assertEqual((result["tier"], result["complete"], rc), ("manual", False, 2))
+
+    def test_odd_paths_read_literally(self):
+        self.repo.write("tests/a*b [x].py", "x = 1\n")
+        rev = self.repo.commit("odd")
+        self.assertEqual(adm.read_file(rev, "tests/a*b [x].py", cwd=str(self.repo.path)), "x = 1\n")
+        self.assertIsNone(adm.read_file(rev, "tests/a*b", cwd=str(self.repo.path)))
+        self.assertIsNone(adm.read_file(rev, "tests", cwd=str(self.repo.path)))
+
+
+class PublishStripTest(unittest.TestCase):
+    def test_manual_strips_auto_before_status(self):
+        api = FakeApi({
+            ("DELETE", "/issues/7/labels/deploy%3Aauto"): (200, []),
+            ("POST", f"/statuses/{HEAD}"): (500, None),
+        })
+        with self.assertRaises(adm.AdmissionError):
+            adm.publish({"tier": "manual", "complete": True}, repo="o/r", pr="7", head_sha=HEAD, token="t",
+                        api_url="https://api", call=api)
+        self.assertEqual([c[0:2] for c in api.calls], [("DELETE", "/issues/7/labels/deploy%3Aauto"),
+                                                       ("POST", f"/statuses/{HEAD}")])
+
+    def test_missing_result_strips_auto_and_writes_failure(self):
+        api = FakeApi({
+            ("DELETE", "/issues/7/labels/deploy%3Aauto"): (404, None),
+            ("POST", f"/statuses/{HEAD}"): (201, {}),
+            ("GET", "/pulls/7"): (200, {"head": {"sha": "b" * 40}}),
+        })
+        self.assertIsNone(adm.publish(None, repo="o/r", pr="7", head_sha=HEAD, token="t", api_url="https://api", call=api))
+        self.assertEqual(api.calls[0][0:2], ("DELETE", "/issues/7/labels/deploy%3Aauto"))
+        self.assertEqual(api.calls[1][2]["state"], "failure")
+
+    def test_failed_strip_stops_everything(self):
+        api = FakeApi({("DELETE", "/issues/7/labels/deploy%3Aauto"): (403, {"message": "no"})})
+        with self.assertRaises(adm.AdmissionError):
+            adm.publish({"tier": "manual", "complete": True, "weakens_tests": True}, repo="o/r", pr="7", head_sha=HEAD,
+                        token="t", api_url="https://api", call=api)
+        self.assertEqual(len(api.calls), 1)
+
+
+class BaseAdvancedTest(RepoCase):
+    def test_changes_on_advanced_base_are_not_blamed_on_pr(self):
+        # PR 从 base 分出去只改 README；主干之后删了一个测试文件。按 merge-base 算，PR 的净改动只有 README。
+        self.repo.run("checkout", "-q", "-b", "feature")
+        self.repo.write("README.md", "pr change\n")
+        head = self.repo.commit("pr")
+        self.repo.run("checkout", "-q", "main")
+        self.repo.rm("tests/test_math.py")
+        main_tip = self.repo.commit("main moved on")
+        result, rc = adm.analyze(main_tip, head, GOOD_BODY, cwd=str(self.repo.path))
+        self.assertEqual((result["weakening"], result["tier"], rc, result["changed_files"]), ([], "auto", 0, 1))
+        self.assertEqual(result["merge_base"], self.base)
 
 
 if __name__ == "__main__":

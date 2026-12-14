@@ -44,7 +44,8 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 - 测试运行器配置有新增、改动或删除：pytest.ini、.pytest.ini、pytest.toml、.pytest.toml、conftest.py、jest / vitest / playwright / mocha / karma 等的配置文件、.coveragerc 等整文件算；vite.config.* 新旧任一版有 `test:` 段就整文件算；pyproject.toml 既比 pytest、coverage、tox 相关节的原文，又用 tomllib 比 `tool.*` 下以 pytest / coverage / tox 开头的键（含 `tool.pytest_env` 这类）的值，任一有变就算（解析不了当改了），setup.cfg / tox.ini 只看 pytest、coverage、tox 的节，package.json 只看 jest / vitest / mocha 等键和名字带 test / spec / e2e 的 scripts；
 - 改了准入策略 `.github/deploy-policy.yml` 本身，或该仓策略里 `manual_only: true`；
 - PR 描述里「风险档 / 迁移 / 新环境变量」三项有一项找不到（当未声明）；风险档声明为「高」（第三档）或认不出（只认 无 / 低 / 中 / 高 / 文档类，低、中、文档类放行，真实风险仍以 diff 判定为准）；迁移、新环境变量不是「无」。认得 `风险档：无`、`- **迁移**: 无`、表格 `| 新环境变量 | 无 |`、标题下一行写「无」等写法，HTML 注释里的不算；
-- 没判完：git 出错、base 在本地取不到（浅克隆）、策略文件写错。此时 job 红，不报绿。
+- PR 的目标分支不是默认分支（工作流里自动传 `base.ref` 和仓的默认分支名）；
+- 没判完：git 出错、base 在本地取不到（浅克隆）、树里有的文件内容读不到（`blob:none` 克隆取不到、对象库坏了）、策略文件写错。此时 job 红，不报绿。
 
 削弱测试（`weakening` 每条 `{file, kind, detail}`）：
 
@@ -61,11 +62,32 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 
 ### 标签和红绿
 
-- commit status：判定写成 PR head 提交上的 status，context `admission`，description 开头是 `auto` 或 `manual`（削弱测试再加 `weakens-tests`，没判完加 `incomplete`，这两种 state 是 failure）。推进器按要部署的那个提交核对它，不只看标签。
-- **消费方（推进器等）不能只看 context 和 description**：有 `statuses: write` 的任何人或工作流都能往同一个提交写一条同名 status。核对时至少要求 status 的 `creator.login` 是 `github-actions[bot]`、`target_url` 指向调用本工作流的那个仓的 Actions run（`https://github.com/<仓>/actions/runs/<run id>`），再用这个 run id 查到 run 确实是调用方的 admission 工作流、`head_sha` 就是要部署的提交；更稳的做法是下载该 run 的 artifact `admission`，核对 JSON 里的 `head` 等于要部署的提交、`tier` 是 `auto`、`complete` 为 true、`weakens_tests` 为 false。squash 合并会生成新提交，要先从合并提交找回 PR 和它最后的 head。
-- PR 标签：`deploy:auto` 或 `deploy:manual`，削弱测试另加 `weakens-tests`；标签不存在时自动建，不该有的自动去掉。打标签前重新取 PR，head 已经不是这次判定的提交就不动标签；同一个 PR 的旧运行会被取消。
+- commit status：判定写成 PR head 提交上的 status，context `admission`，description 开头是 `auto` 或 `manual`（削弱测试再加 `weakens-tests`，没判完加 `incomplete`，这两种 state 是 failure）。
+- PR 标签：`deploy:auto` 或 `deploy:manual`，削弱测试另加 `weakens-tests`；标签不存在时自动建，不该有的自动去掉。判定不是 auto 时（含判定没跑、结果读不到）先摘 `deploy:auto` 再写 status 和别的标签，摘不掉就判红；打标签前重新取 PR，head 已经不是这次判定的提交就不动标签。
 - 削弱测试、或没判完时 job 红；只是 `deploy:manual` 不红。这项检查要不要进各仓的 gate，由各仓自己定。
 - 只用 `GITHUB_TOKEN`，权限 `contents: read` + `pull-requests: write`（标签）+ `statuses: write`（commit status）；脚本按本工作流自己的提交取，PR 改不了判它的脚本。
+
+### 消费方（推进器等）：PR 上的结果只是提示
+
+PR 上的 status、标签、artifact **都不能当部署依据**：`pull_request` 事件跑的是 PR head 里的调用文件，PR 可以把它改成不调本工作流、自己用 `statuses: write` 写一条 `admission=success "auto"`，再传一份手写的 artifact，creator 照样是 `github-actions[bot]`。
+
+部署前的最终判定，推进器必须在可信环境里自己做：
+
+1. 用默认分支上的代码（或钉死的本仓提交）里的 `admission.py`，不跑 PR 里的任何工作流、脚本；
+2. 被检查仓用完整克隆（不能是浅克隆或 `--filter=blob:none`）；
+3. 对合并提交重跑 `analyze`：`--base` 是合并前的默认分支提交（合并提交的第一个父提交），`--head` 是合并提交（squash 合并同样），`--base-ref` / `--default-branch` 都写默认分支名，PR 描述取合并时的那版；
+4. 只认 `tier == "auto"`、`complete == true`、`weakens_tests == false`、退出码 0；另外核 PR 的目标分支就是默认分支（JSON 里的 `base_ref` 等于 `default_branch`；目标分支不是默认分支的 PR 一律判 manual）。
+
+```sh
+git -C /path/to/repo fetch origin
+python3 -I /path/to/trusted/admission.py analyze \
+  --repo-dir /path/to/repo \
+  --base <合并前的默认分支提交> --head <合并提交> \
+  --base-ref main --default-branch main \
+  --pr-body-file pr-body.md --out admission.json
+```
+
+`analyze` 只用标准库和本地 git，不需要 Actions 环境变量、令牌或网络。退出码：0 判完、没有削弱；1 有削弱；2 没判完（这时 JSON 里 `complete` 为 false，一律当 manual）。
 
 ### 准入策略 `.github/deploy-policy.yml`（可选）
 
@@ -123,10 +145,4 @@ jobs:
 新环境变量：无
 ```
 
-本地也能跑（在被检查仓的根目录）：
-
-```sh
-python3 path/to/admission.py analyze --base origin/main --head HEAD --pr-body-file pr.md
-```
-
-退出码：0 判完、没有削弱；1 有削弱；2 没判完。
+本地或推进器怎么跑 `analyze` 见上面「消费方」一节。

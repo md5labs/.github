@@ -475,11 +475,21 @@ def merge_base(base: str, head: str, cwd=None) -> str:
 
 
 def read_file(rev: str, path: str, cwd=None) -> str | None:
-    """rev 里 path 的内容；不存在返回 None，二进制当空文本。"""
-    p = subprocess.run(["git", "cat-file", "-e", f"{rev}:{path}"], capture_output=True, cwd=cwd)
-    if p.returncode != 0:
+    """rev 里 path 的内容；树里没有这个路径返回 None，二进制、子模块当空文本。
+    树里有、内容却读不到（partial clone 取不到、对象库坏了）抛 AdmissionError，不能当「文件不存在」。"""
+    out = git("--literal-pathspecs", "ls-tree", "-z", rev, "--", path, cwd=cwd)
+    entry = next((e for e in out.split(b"\0") if e.partition(b"\t")[2].decode("utf-8", "surrogateescape") == path), None)
+    if entry is None:
         return None
-    data = git("cat-file", "blob", f"{rev}:{path}", cwd=cwd)
+    meta = entry.partition(b"\t")[0].split()
+    if len(meta) != 3:
+        raise AdmissionError(f"git ls-tree 的输出认不出（{rev}:{path}）")
+    kind, sha = meta[1].decode(), meta[2].decode()
+    if kind == "tree":
+        return None  # 是目录，不是文件
+    if kind != "blob":
+        return ""  # 子模块
+    data = git("cat-file", "blob", sha, cwd=cwd)
     if b"\0" in data:
         return ""
     return data.decode("utf-8", "replace")
@@ -671,10 +681,16 @@ def _clip(s: str, n: int = 80) -> str:
     return s if len(s) <= n else s[:n] + "…"
 
 
-def analyze(base: str, head: str, pr_body: str | None, cwd=None) -> tuple[dict, int]:
+def analyze(base: str, head: str, pr_body: str | None, cwd=None, *, base_ref: str | None = None,
+            default_branch: str | None = None) -> tuple[dict, int]:
+    """base_ref / default_branch：PR 的目标分支名和仓的默认分支名。给了 default_branch 时，base_ref 必须等于它，
+    否则判 manual（PR 先合进别的分支、再由那个分支合进主干时，这里看到的净改动不是最终进主干的改动）。"""
     result: dict = {"tier": "manual", "reasons": [], "weakens_tests": False, "weakening": [], "complete": False,
-                    "base": base, "head": head, "merge_base": None, "changed_files": 0}
+                    "base": base, "head": head, "base_ref": base_ref, "default_branch": default_branch,
+                    "merge_base": None, "changed_files": 0}
     reasons: list[str] = result["reasons"]
+    if default_branch is not None and base_ref != default_branch:
+        reasons.append(f"PR 的目标分支（{base_ref or '没给'}）不是默认分支（{default_branch}），按人工部署")
     try:
         base_c = resolve_commit(base, "base", cwd)
         head_c = resolve_commit(head, "head", cwd)
@@ -830,11 +846,21 @@ def github_api(method: str, url: str, token: str, data=None, *, opener=urllib.re
     raise AdmissionError(f"{method} {url} 失败（重试 {attempts} 次）：{last}")
 
 
+def strip_auto(*, repo: str, pr: str, token: str, api_url: str, call=github_api) -> None:
+    """摘掉 PR 上的 deploy:auto（本来就没有也算成功），摘不掉抛 AdmissionError。"""
+    status, payload = call("DELETE", f"{api_url}/repos/{repo}/issues/{pr}/labels/{urllib.parse.quote(LABEL_AUTO, safe='')}", token)
+    if status not in (200, 404):
+        raise AdmissionError(f"摘 PR #{pr} 的 {LABEL_AUTO} 失败：HTTP {status} {payload}")
+
+
 def sync_labels(want: list[str], *, repo: str, pr: str, token: str, api_url: str, call=github_api) -> list[str]:
     """标签不存在先建，加上 want，去掉不该有的受管标签。返回 PR 上现在的受管标签。"""
     def q(s: str) -> str:
         return urllib.parse.quote(s, safe="")
 
+    # 先摘 deploy:auto：后面任何一步失败，PR 上都不会留着旧判定的 auto
+    if LABEL_AUTO not in want:
+        strip_auto(repo=repo, pr=pr, token=token, api_url=api_url, call=call)
     for name in want:
         status, _ = call("GET", f"{api_url}/repos/{repo}/labels/{q(name)}", token)
         if status == 404:
@@ -866,7 +892,9 @@ def cmd_analyze(args) -> int:
             body = fh.read()
     else:
         body = os.environ.get("PR_BODY")
-    result, rc = analyze(args.base, args.head, body)
+    base_ref = args.base_ref if args.base_ref is not None else (os.environ.get("BASE_REF") or None)
+    default_branch = args.default_branch if args.default_branch is not None else (os.environ.get("DEFAULT_BRANCH") or None)
+    result, rc = analyze(args.base, args.head, body, cwd=args.repo_dir, base_ref=base_ref, default_branch=default_branch)
     text = json.dumps(result, ensure_ascii=False, indent=2)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
@@ -895,8 +923,11 @@ def status_for(result: dict | None) -> tuple[str, str]:
 
 def publish(result: dict | None, *, repo: str, pr: str, head_sha: str, token: str, api_url: str, target_url: str = "",
             call=github_api) -> list[str] | None:
-    """先把判定写成 head_sha 上的 commit status（context admission），再维护 PR 标签。
+    """判定不是 auto 就先摘 deploy:auto；再把判定写成 head_sha 上的 commit status（context admission），再维护 PR 标签。
     打标签前重新取 PR：head 已经不是这次判定的提交（判定期间又推了新提交）就不动标签，返回 None，留给新提交那次运行。"""
+    # 这次判定不是 auto（含判定没做、结果读不到）就先摘 deploy:auto，再写 status：写 status 失败时也不会留着旧的 auto
+    if LABEL_AUTO not in labels_for(result):
+        strip_auto(repo=repo, pr=pr, token=token, api_url=api_url, call=call)
     state, desc = status_for(result)
     payload = {"state": state, "context": STATUS_CONTEXT, "description": desc[:140]}
     if target_url:
@@ -949,6 +980,9 @@ def main(argv=None) -> int:
     a.add_argument("--base", required=True, help="base 提交（PR 的目标分支提交）")
     a.add_argument("--head", required=True, help="head 提交")
     a.add_argument("--pr-body-file", help="PR 描述文本文件；不给就读环境变量 PR_BODY，都没有当未声明")
+    a.add_argument("--base-ref", help="PR 的目标分支名（不给就读环境变量 BASE_REF）")
+    a.add_argument("--default-branch", help="仓的默认分支名（不给就读环境变量 DEFAULT_BRANCH）；给了就要求 base-ref 等于它")
+    a.add_argument("--repo-dir", help="被检查仓的目录（完整克隆，不能是浅克隆或 blob:none）；不给就用当前目录")
     a.add_argument("--out", help="JSON 另写一份到这个文件")
     a.add_argument("--summary", action="store_true", help="写 job summary 和 annotation（在 Actions 里用）")
     a.set_defaults(func=cmd_analyze)
