@@ -151,9 +151,9 @@ class DeclarationTest(unittest.TestCase):
     def test_missing_or_not_none_is_manual(self):
         self.assertEqual(len(adm.check_declarations("## 目标\n\n改文档\n")), 3)
         self.assertEqual(len(adm.check_declarations(None)), 1)
-        reasons = adm.check_declarations("风险档：中\n迁移：无\n新环境变量：APP_KEY\n")
+        reasons = adm.check_declarations("风险档：高\n迁移：无\n新环境变量：APP_KEY\n")
         self.assertEqual(len(reasons), 2)
-        self.assertIn("风险档", reasons[0])
+        self.assertIn("风险档」为高", reasons[0])
         self.assertIn("新环境变量", reasons[1])
         # HTML 注释里的模板示例不算声明
         self.assertEqual(len(adm.check_declarations("<!--\n风险档：无\n迁移：无\n新环境变量：无\n-->\n")), 3)
@@ -161,6 +161,23 @@ class DeclarationTest(unittest.TestCase):
         self.assertEqual(len(adm.check_declarations("风险档：无\n迁移：无新迁移\n新环境变量：无\n")), 1)
         # 同一项写了两次、有一次不是无
         self.assertEqual(len(adm.check_declarations(GOOD_BODY + "迁移：有\n")), 1)
+
+    def test_risk_tier_only_high_is_manual(self):
+        for tier in ("低", "中", "无", "文档类", "低（只改文档）", "**中**", "第二档"):
+            with self.subTest(tier=tier):
+                self.assertEqual(adm.check_declarations(f"风险档：{tier}\n迁移：无\n新环境变量：无\n"), [])
+        for tier in ("高", "第三档", "高（碰计费）"):
+            with self.subTest(tier=tier):
+                reasons = adm.check_declarations(f"风险档：{tier}\n迁移：无\n新环境变量：无\n")
+                self.assertEqual(len(reasons), 1)
+                self.assertIn("为高", reasons[0])
+        for tier in ("待定", "很低"):
+            with self.subTest(tier=tier):
+                reasons = adm.check_declarations(f"风险档：{tier}\n迁移：无\n新环境变量：无\n")
+                self.assertIn("认不出", reasons[0])
+        # 风险档放行不影响另两项：迁移、新环境变量缺项或不是无照样 manual
+        self.assertEqual(len(adm.check_declarations("风险档：中\n迁移：新增一张表\n")), 2)
+        self.assertEqual(len(adm.check_declarations("迁移：无\n新环境变量：无\n")), 1)
 
 
 # ---------------------------------------------------------------- 各种削弱：正反例
@@ -298,11 +315,18 @@ class ThresholdLoweredTest(RepoCase):
         self.assertEqual(self.kinds(result), ["threshold_lowered"])
         self.assertIn("fail_under：80 → 70", result["weakening"][0]["detail"])
 
-    def test_cli_flag_and_timeout_lowered_are_weakening(self):
-        self.repo.write("Makefile", "test:\n\tpytest --cov --cov-fail-under=85 --timeout 30\n")
+    def test_cli_coverage_flag_lowered_is_weakening(self):
+        self.repo.write("Makefile", "test:\n\tpytest --cov --cov-fail-under=85 --timeout 60\n")
         result, _ = self.judge()
-        details = sorted(w["detail"] for w in result["weakening"])
-        self.assertEqual(details, ["cov_fail_under：90 → 85", "timeout：60 → 30"])
+        self.assertEqual([w["detail"] for w in result["weakening"]], ["cov_fail_under：90 → 85"])
+
+    def test_timeout_changes_are_not_weakening(self):
+        for t in ("30", "120"):  # 调小更严、调大是放宽上限，都不算
+            with self.subTest(timeout=t):
+                self.repo.write("Makefile", f"test:\n\tpytest --cov --cov-fail-under=90 --timeout {t}\n")
+                self.repo.write("tests/test_perf.py", f"TIMEOUT = {t}\n\ndef test_fast():\n    assert elapsed() < 2\n\nTHRESHOLD = 0.9\n")
+                result, _ = self.judge()
+                self.assertEqual(result["weakening"], [])
 
     def test_jest_per_metric_threshold_lowered_is_weakening(self):
         self.repo.write("jest.config.js", "module.exports = { coverageThreshold: { global: { lines: 85, branches: 80 } } }\n")
@@ -333,7 +357,8 @@ class ThresholdLoweredTest(RepoCase):
     def test_per_metric_keys_outside_coverage_config_ignored(self):
         self.assertEqual(adm.thresholds("lines: 3\n", per_metric=False), {})
         self.assertEqual(adm.thresholds("lines: 3\n", per_metric=True), {"lines": [3.0]})
-        self.assertEqual(adm.thresholds("timeout: 500ms\n", per_metric=False), {"timeout": [0.5]})
+        self.assertEqual(adm.thresholds("timeout: 500ms\n", per_metric=False), {})
+        self.assertEqual(adm.thresholds("fail_under: 80\n", per_metric=False), {"fail_under": [80.0]})
 
 
 class MigrationModifiedTest(RepoCase):

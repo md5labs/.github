@@ -74,6 +74,10 @@ COVERAGE_CONFIG_GLOBS = ["package.json", "jest.config.*", "vitest.config.*", "vi
 
 # 三项声明：写成「无」才算没有；找不到当未声明
 DECLARATION_ITEMS = ("风险档", "迁移", "新环境变量")
+# 风险档：只有声明为「高」（merge-rules 第三档）才判 manual；低 / 中 / 文档类放行（真实风险仍以 diff 判定为准）。
+# 认不出的写法按 manual。迁移、新环境变量两项仍须写「无」。
+RISK_TIER_PASS = {"无", "低", "低档", "中", "中档", "文档", "文档类", "一档", "二档", "第一档", "第二档"}
+RISK_TIER_HIGH = {"高", "高档", "三档", "第三档"}
 
 LABEL_AUTO = "deploy:auto"
 LABEL_MANUAL = "deploy:manual"
@@ -117,7 +121,6 @@ FLAG_NUM_RE = re.compile(r"(?<![\w-])--(?P<key>[A-Za-z][\w-]*)(?:=|\s+)[\"']?(?P
 KV_NUM_RE = re.compile(r"(?<![\w.-])[\"']?(?P<key>[A-Za-z_][\w.-]*)[\"']?\s*[:=]\s*[\"']?(?P<num>\d+(?:\.\d+)?)(?P<unit>ms|s|m)?(?![\w.])")
 COVERAGE_KEY_RE = re.compile(r"^(?:cov_fail_under|fail_under|min_coverage|minimum_coverage|coverage_threshold|"
                              r"coverage_min|threshold)$")
-TIMEOUT_KEY_RE = re.compile(r"^(?:timeout|\w+_timeout|timeout_\w+)$")
 PER_METRIC_KEYS = {"branches", "functions", "lines", "statements"}
 
 # 被收集的测试函数 / 用例：Python def test*、Go func Test* / Benchmark* / Fuzz* / Example*、JS it( / test( / specify(、
@@ -296,19 +299,19 @@ def thresholds(text: str, *, per_metric: bool) -> dict[str, list[float]]:
         for rx in (FLAG_NUM_RE, KV_NUM_RE):
             for m in rx.finditer(line):
                 key = m.group("key").lower().replace("-", "_").split(".")[-1]
-                if COVERAGE_KEY_RE.match(key) or TIMEOUT_KEY_RE.match(key) or (per_metric and key in PER_METRIC_KEYS):
+                if COVERAGE_KEY_RE.match(key) or (per_metric and key in PER_METRIC_KEYS):
                     found.setdefault(key, []).append(_num(m.group("num"), m.group("unit")))
     return found
 
 
 def lowered_thresholds(old: str, new: str, *, per_metric: bool) -> list[str]:
-    """数字变小的阈值（取各键最小值比）；覆盖率阈值整个删掉也算。超时阈值删掉不算（删了用默认值，不一定更松）。"""
+    """「下限」类阈值（覆盖率、threshold）数字变小（取各键最小值比），整个删掉也算。
+    超时不在其中：调小更严、调大是放宽上限，都不算削弱。"""
     before, after = thresholds(old, per_metric=per_metric), thresholds(new, per_metric=per_metric)
     out = []
     for key, vals in sorted(before.items()):
         if key not in after:
-            if not TIMEOUT_KEY_RE.match(key):
-                out.append(f"{key}：{_fmt(min(vals))} → 删除")
+            out.append(f"{key}：{_fmt(min(vals))} → 删除")
             continue
         if min(after[key]) < min(vals):
             out.append(f"{key}：{_fmt(min(vals))} → {_fmt(min(after[key]))}")
@@ -531,7 +534,8 @@ def _decl_value(raw: str) -> str:
 
 
 def check_declarations(body: str | None) -> list[str]:
-    """PR 描述里「风险档 / 迁移 / 新环境变量」三项：哪项不是「无」、或找不到，返回对应的原因（空列表=三项都是无）。
+    """PR 描述里「风险档 / 迁移 / 新环境变量」三项：找不到、风险档为高或认不出、迁移 / 新环境变量不是「无」的，返回对应的原因
+    （空列表=都放行）。
     认「风险档：无」「- **迁移**: 无」「| 新环境变量 | 无 |」「## 迁移」下一行写「无」等写法；HTML 注释里的不算。"""
     if body is None:
         return ["没有提供 PR 描述，三项声明（风险档 / 迁移 / 新环境变量）当未声明"]
@@ -554,6 +558,13 @@ def check_declarations(body: str | None) -> list[str]:
         vals = values[item]
         if not vals:
             reasons.append(f"PR 描述里没找到「{item}」，当未声明")
+        elif item == "风险档":
+            high = [v for v in vals if v in RISK_TIER_HIGH]
+            odd = [v or "（空）" for v in vals if v not in RISK_TIER_HIGH and v not in RISK_TIER_PASS]
+            if high:
+                reasons.append("PR 描述里「风险档」为高（第三档）")
+            if odd:
+                reasons.append(f"PR 描述里「风险档」认不出（写的是：{'、'.join(odd)}；只认 无 / 低 / 中 / 高 / 文档类）")
         elif any(v != "无" for v in vals):
             shown = "、".join(v or "（空）" for v in vals if v != "无")
             reasons.append(f"PR 描述里「{item}」不是「无」（写的是：{shown}）")

@@ -43,7 +43,7 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 - 已有测试文件里有测试用例的名字消失、但用例数没少（多半是改名：Python `def test_*`、Go `func Test*`、JS `it` / `test` / `specify('名字')`）；
 - 测试运行器配置有新增、改动或删除：pytest.ini、.pytest.ini、pytest.toml、.pytest.toml、conftest.py、jest / vitest / playwright / mocha / karma 等的配置文件、.coveragerc 等整文件算；vite.config.* 新旧任一版有 `test:` 段就整文件算；pyproject.toml 既比 pytest、coverage、tox 相关节的原文，又用 tomllib 比 `tool.*` 下以 pytest / coverage / tox 开头的键（含 `tool.pytest_env` 这类）的值，任一有变就算（解析不了当改了），setup.cfg / tox.ini 只看 pytest、coverage、tox 的节，package.json 只看 jest / vitest / mocha 等键和名字带 test / spec / e2e 的 scripts；
 - 改了准入策略 `.github/deploy-policy.yml` 本身，或该仓策略里 `manual_only: true`；
-- PR 描述里「风险档 / 迁移 / 新环境变量」三项有一项不是「无」，或找不到（当未声明）。认得 `风险档：无`、`- **迁移**: 无`、表格 `| 新环境变量 | 无 |`、标题下一行写「无」等写法，HTML 注释里的不算；
+- PR 描述里「风险档 / 迁移 / 新环境变量」三项有一项找不到（当未声明）；风险档声明为「高」（第三档）或认不出（只认 无 / 低 / 中 / 高 / 文档类，低、中、文档类放行，真实风险仍以 diff 判定为准）；迁移、新环境变量不是「无」。认得 `风险档：无`、`- **迁移**: 无`、表格 `| 新环境变量 | 无 |`、标题下一行写「无」等写法，HTML 注释里的不算；
 - 没判完：git 出错、base 在本地取不到（浅克隆）、策略文件写错。此时 job 红，不报绿。
 
 削弱测试（`weakening` 每条 `{file, kind, detail}`）：
@@ -54,7 +54,7 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 | `test_modified_assertion_removed` | 已有测试文件里断言总数变少（注释掉也算）；改测试名、挪位置、加测试不算 |
 | `test_case_removed` | 已有测试文件里被收集的测试函数 / 用例变少（Python `def test*`、JS `it(` / `test(`、Go `func Test*`、Rust `#[test]`、`@Test` 等） |
 | `skip_added` | 已有测试文件或测试配置里跳过标记变多：pytest 的 skip / skipif / xfail、unittest.skip、`it.skip`、`xit`、`.only`、Go 的 `t.Skip`、Rust 的 `#[ignore]`、`collect_ignore`、`--deselect` / `--ignore` 等；新增的 conftest.py 也查；测试配置（含新增的）里决定收集 / 选择范围的行（`testpaths`、`python_files`、pytest 的 `-k` / `-m`、`--ignore` / `--deselect`、jest 的 `testMatch` / `testPathIgnorePatterns`、vitest 等配置的 `include` / `exclude` 等）有新增或改动也算 |
-| `threshold_lowered` | 测试文件和测试配置（pyproject、pytest.ini、package.json、jest / vitest 配置、Makefile、CI 工作流等）里覆盖率阈值（`fail_under`、`--cov-fail-under`、jest 的 lines / branches 等）、`threshold`、超时阈值的数字变小；覆盖率阈值整个删掉也算 |
+| `threshold_lowered` | 测试文件和测试配置（pyproject、pytest.ini、package.json、jest / vitest 配置、Makefile、CI 工作流等）里覆盖率阈值（`fail_under`、`--cov-fail-under`、jest 的 lines / branches 等）、`threshold` 这类「下限」数字变小；覆盖率阈值整个删掉也算。超时不算（调小更严，调大是放宽上限） |
 | `migration_modified` | base 里已有的迁移文件被改、被删、被挪走 |
 
 新增测试文件、新增测试函数不算削弱。
@@ -115,7 +115,7 @@ jobs:
       runs-on: '"ubuntu-latest"' # 和本仓 CI 一样的 runner 标签（JSON 字符串）
 ```
 
-检查名是「admission / admission」。PR 模板里加上三项（不是「无」就写清是什么）：
+检查名是「admission / admission」。PR 模板里加上三项（风险档写 无 / 低 / 中 / 高，迁移和新环境变量不是「无」就写清是什么）：
 
 ```markdown
 风险档：无
