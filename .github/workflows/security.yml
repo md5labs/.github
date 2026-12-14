@@ -1,0 +1,466 @@
+# 安全检查（md5labs 各仓共用的可复用工作流）。
+# 每个 PR、每次推默认分支、每周一定时跑一遍不调模型的确定性扫描，结果只进 job summary 和 artifact（不上传 SARIF，
+# 不需要任何仓库 secret）。判断逻辑在同仓 .github/scripts/security_checks.py（只用标准库，测试在 tests/test_security_checks.py），
+# 各 job 按本工作流自己的提交（job.workflow_sha）取这份脚本，不读被检查仓里的同名文件。五项检查加一个汇总：
+#   prep      算这次要看的改动范围（PR：merge-base..head；推送：before..after；定时 / 手动：全量）；
+#             改动碰了 AI 配置或钩子（.claude/、.mcp.json、AGENTS.md、CLAUDE.md、.agents/、.githooks/、任何 hooks 目录）
+#             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）、registry 配置（.npmrc、.yarnrc、
+#             .yarnrc.yml、pnpm-workspace.yaml、pip.conf、uv.toml）时，在 summary 顶部和 annotation 里标出来，只提醒、不红。
+#   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
+#   gitleaks  PR 上扫「净改动」：git diff --text merge-base..head 的新增行（喂给 gitleaks stdin），再加上新增 / 改动的文件
+#             在 head 的完整内容（拷到临时目录扫，二进制文件逐个走 stdin），都不认行内 gitleaks:allow、不受 .gitattributes 影响；
+#             base / head 本地取不到算没扫完，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫。
+#             PR 上的发现和没扫完目前都只提示（见下），PR 上 .gitleaks.toml / .gitleaksignore 换回 base 的版本。
+#             不扫中间提交：PR 里加了又删的密钥不在净改动里，由每周的 trufflehog 全历史扫描兜底（只认有效密钥）。
+#             推送和定时用 gitleaks dir 扫当前整棵树：gitleaks dir 不扫二进制文件，也跳过它默认放行的路径（锁文件、go.sum、
+#             图片、pdf、node_modules/ 等），这两类哪种模式都不覆盖。推送（base..head）改了仓根 .gitleaks.toml / .gitleaksignore 的，
+#             把这两个文件换回推送前的版本再扫（推送前没有就删掉），并出 error「扫描器配置被改动，需人工确认」、job 红；
+#             定时 / 手动全量照用主干现有配置。误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
+#             「文件:规则:起始行:内容哈希」，只放行改动文件里原有的发现，整段里碰到 PR 新增行的一律不放行；推送 / 定时是「文件:规则:行」。
+#             退出码不对、日志里有 ERR、没出报告都算没扫完。
+#             PR 上目前只提示：有发现、没扫完、扫描器崩溃都只出 warning annotation 和 summary，job 不红、汇总不计入；
+#             推送 / 定时扫整棵树，有发现或没扫完照常红（合并后推送主干时兜住，二进制和默认放行路径除外）。
+#   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
+#             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
+#   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
+#             收集全部输入（不按 .gitignore 跳过）、语法错的文件直接红，行内 # zizmor: ignore 和配置里的 ignore 规则都不算数。
+#   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时
+#             （npmmirror 等同步 npm 的镜像按包名去 npm 查），registry 查不到、请求重试 3 次仍失败、来源认不出
+#             （git、tarball 地址、私有源、registry 配置指到别处——锁文件写了镜像地址的也算，npm 会按配置换源——、
+#             requirements 里白名单以外的选项）都算红，并写明原因；
+#             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
+#             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
+#             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
+#   security  汇总：上面任一红它就红，被跳过的不算红，PR 上 gitleaks 的结果不计入。以后当必过检查用。
+#
+# 各仓的调用文件写法：
+#   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
+#   concurrency 只取消 PR 上的旧运行：cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+#   （推送上的运行要跑完，被取消的那次推送的新依赖不会再有人查）
+#   jobs.security.uses: md5labs/.github/.github/workflows/security.yml@<提交 SHA>
+#   with.runs-on: 和该仓 CI 一样的 runner 标签（JSON 字符串）
+# 检查名是「security / security」。
+#
+# 扫描器是官方发布的二进制，版本和 SHA-256 钉在下面的 env 里（gitleaks / osv-scanner 取自各自发布的 checksums 文件，
+# zizmor 的发布没有 checksums 文件，取 GitHub 发布页给这个文件记的 sha256 摘要），下载后先校验再用，只放在 runner 的
+# temp 目录，job 结束由 runner 清掉。升级时三样一起改：版本号、下载地址里的版本、SHA-256。
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
+        type: string
+        default: '"ubuntu-latest"'
+      summary-detail:
+        description: >-
+          false 时，已有问题（不是这个 PR 带进来的）在 summary 里只写数量和类型，不写文件、包名和位置，也不上传带明细的 artifact；
+          按公开仓对待的仓用。这个 PR 自己带进来、导致变红的问题照常写明。
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OSV_SCANNER_VERSION: 2.7.1
+  OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  ZIZMOR_VERSION: 1.33.1
+  ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+  # 新依赖闸解析 pnpm 锁文件和 YAML 配置用的 PyYAML：只取源码包里的纯 Python 部分，不用 pip、不编译。
+  # SHA-256 取自 PyPI 给这个文件记的摘要。升级时版本号、下载地址、SHA-256 一起改。
+  PYYAML_VERSION: 6.0.4
+  PYYAML_URL: https://files.pythonhosted.org/packages/76/b8/c0b780928e2fb1c87e9e375818c6f121da2398b071012d1747be300b83f4/pyyaml-6.0.4.tar.gz
+  PYYAML_SHA256: e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a
+  # osv-scanner 认得的锁文件（按文件名，任何目录；node_modules 下的不算）
+  LOCKFILE_RE: '(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|composer\.lock|Gemfile\.lock)$'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prep:
+    name: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.range.outputs.mode }}
+      base: ${{ steps.range.outputs.base }}
+      head: ${{ steps.range.outputs.head }}
+      github_changed: ${{ steps.range.outputs.github_changed }}
+      lock_changed: ${{ steps.range.outputs.lock_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/security-tool"
+          mv .security-tool/.github/scripts "$RUNNER_TEMP/security-tool"
+          rm -rf .security-tool
+          [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
+          echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: 算改动范围，标出 AI 配置改动
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mode=full
+          base=
+          case "$EVENT" in
+            pull_request|pull_request_target)
+              mode=pr
+              base=$(git merge-base "$PR_BASE_SHA" "$HEAD_SHA") || { echo "::error::找不到 PR 的 base（$PR_BASE_SHA）和 head 的共同祖先"; exit 1; } ;;
+            push)
+              if [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                mode=push
+                base=$(git merge-base "$BEFORE" "$HEAD_SHA") || { echo "::error::找不到推送前（$BEFORE）和推送后的共同祖先"; exit 1; }
+              fi ;;
+          esac
+          {
+            echo "mode=$mode"
+            echo "base=$base"
+            echo "head=$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
+          MODE="$mode" BASE="$base" python3 -I "$SECURITY_TOOL" prep
+
+  gitleaks:
+    name: gitleaks
+    needs: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      # 完整检出（不用 blob:none）：PR 上 base、head 和它们的 merge-base 的内容都在本地，扫描时不向远端补取。
+      # 检出到单独的子目录：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓（partial clone），
+      # 在那上面再检出照样缺文件内容。推送上也要完整检出：改了 gitleaks 配置时要取推送前的版本。定时 / 手动只扫当前整棵树，浅检出就够。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          path: gitleaks-src
+          fetch-depth: ${{ needs.prep.outputs.mode == 'full' && '1' || '0' }}
+          persist-credentials: false
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/security-tool"
+          mv .security-tool/.github/scripts "$RUNNER_TEMP/security-tool"
+          rm -rf .security-tool
+          [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
+          echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: PR 上把扫描器配置换回 base 的版本（PR 不能自己关检查）
+        if: needs.prep.outputs.mode == 'pr'
+        working-directory: gitleaks-src
+        env:
+          BASE: ${{ needs.prep.outputs.base }}
+        run: python3 -I "$SECURITY_TOOL" pin-configs
+
+      # PR 上只提示：装不上、扫描器崩溃都不让 job 变红（扫描步骤会把没扫完写成 warning）
+      - name: 装 gitleaks（校验 SHA-256）
+        continue-on-error: ${{ needs.prep.outputs.mode == 'pr' }}
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/gitleaks.tar.gz" "$url" || { echo "::error::下载 gitleaks 失败：$url"; exit 1; }
+          echo "$GITLEAKS_SHA256  $bin/gitleaks.tar.gz" | sha256sum -c --quiet - || { echo "::error::gitleaks 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$bin/gitleaks.tar.gz" -C "$bin" gitleaks
+          rm -f "$bin/gitleaks.tar.gz"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 扫密钥
+        continue-on-error: ${{ needs.prep.outputs.mode == 'pr' }}
+        working-directory: gitleaks-src
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: python3 -I "$SECURITY_TOOL" gitleaks
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # summary-detail: false 的仓（按公开仓对待）不传带明细的报告
+        if: always() && inputs.summary-detail
+        with:
+          name: security-gitleaks
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  osv:
+    name: osv-scanner
+    needs: prep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      # 要按需从远端补取 base 的锁文件和扫描器配置（blob:none），所以保留检出时写入的只读令牌；
+      # job 结束时 checkout 的收尾步骤会把它清掉，扫描器不执行仓里的任何代码。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取历史文件内容，见上面的注释
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/security-tool"
+          mv .security-tool/.github/scripts "$RUNNER_TEMP/security-tool"
+          rm -rf .security-tool
+          [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
+          echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: PR 上把扫描器配置换回 base 的版本（PR 不能自己关检查）
+        if: needs.prep.outputs.mode == 'pr'
+        env:
+          BASE: ${{ needs.prep.outputs.base }}
+        run: python3 -I "$SECURITY_TOOL" pin-configs
+
+      - name: 装 osv-scanner（校验 SHA-256）
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/google/osv-scanner/releases/download/v$OSV_SCANNER_VERSION/osv-scanner_linux_amd64"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/osv-scanner" "$url" || { echo "::error::下载 osv-scanner 失败：$url"; exit 1; }
+          echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c --quiet - || { echo "::error::osv-scanner 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          chmod +x "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 扫锁文件里的已知漏洞
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          LOCK_CHANGED: ${{ needs.prep.outputs.lock_changed }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: python3 -I "$SECURITY_TOOL" osv
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # summary-detail: false 的仓（按公开仓对待）不传带明细的报告
+        if: always() && inputs.summary-detail
+        with:
+          name: security-osv
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  zizmor:
+    name: zizmor
+    needs: prep
+    if: needs.prep.outputs.mode == 'full' || needs.prep.outputs.github_changed == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      # 完整检出（不用 blob:none、不带令牌）：PR 上 pin-configs 要从 base 取扫描器配置的内容，全在本地才不用向远端补取。
+      # 检出到单独的子目录，理由同 gitleaks：自托管 runner 会复用工作区，默认目录可能是别的 job 留下的 blob:none 仓（partial clone），
+      # 在那上面再检出照样缺历史文件内容，pin-configs 去补取又没有令牌，会报缺对象。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          path: zizmor-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/security-tool"
+          mv .security-tool/.github/scripts "$RUNNER_TEMP/security-tool"
+          rm -rf .security-tool
+          [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
+          echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: PR 上把扫描器配置换回 base 的版本（PR 不能自己关检查）
+        if: needs.prep.outputs.mode == 'pr'
+        working-directory: zizmor-src
+        env:
+          BASE: ${{ needs.prep.outputs.base }}
+        run: python3 -I "$SECURITY_TOOL" pin-configs
+
+      - name: 装 zizmor（校验 SHA-256）
+        run: |
+          set -euo pipefail
+          [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
+          bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"
+          url="https://github.com/zizmorcore/zizmor/releases/download/v$ZIZMOR_VERSION/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$bin/zizmor.tar.gz" "$url" || { echo "::error::下载 zizmor 失败：$url"; exit 1; }
+          echo "$ZIZMOR_SHA256  $bin/zizmor.tar.gz" | sha256sum -c --quiet - || { echo "::error::zizmor 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$bin/zizmor.tar.gz" -C "$bin"
+          rm -f "$bin/zizmor.tar.gz"
+          [ -x "$bin/zizmor" ] || { echo "::error::zizmor 压缩包里没有 zizmor 可执行文件"; exit 1; }
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 审 GitHub Actions 配置
+        working-directory: zizmor-src
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          DETAIL: ${{ inputs.summary-detail }}
+        run: python3 -I "$SECURITY_TOOL" zizmor
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # summary-detail: false 的仓（按公开仓对待）不传带明细的报告
+        if: always() && inputs.summary-detail
+        with:
+          name: security-zizmor
+          path: ${{ runner.temp }}/security-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  deps:
+    name: new-deps
+    needs: prep
+    if: (needs.prep.outputs.mode == 'pr' || needs.prep.outputs.mode == 'push') && needs.prep.outputs.lock_changed == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      # 要按需从远端补取 base 的锁文件（blob:none），理由同 osv-scanner
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prep.outputs.head }}
+          fetch-depth: 0
+          filter: blob:none # zizmor: ignore[artipacked] 要带令牌按需补取 base 的锁文件，见上面的注释
+
+      - name: 取检查脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把检查脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定检查脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/security-tool"
+          mv .security-tool/.github/scripts "$RUNNER_TEMP/security-tool"
+          rm -rf .security-tool
+          [ -f "$RUNNER_TEMP/security-tool/security_checks.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/security_checks.py"; exit 1; }
+          echo "SECURITY_TOOL=$RUNNER_TEMP/security-tool/security_checks.py" >> "$GITHUB_ENV"
+
+      - name: 装 PyYAML（纯 Python，校验 SHA-256）
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/security-pydeps"; mkdir -p "$dir"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$dir/pyyaml.tar.gz" "$PYYAML_URL" || { echo "::error::下载 PyYAML 失败：$PYYAML_URL"; exit 1; }
+          echo "$PYYAML_SHA256  $dir/pyyaml.tar.gz" | sha256sum -c --quiet - || { echo "::error::PyYAML 下载文件的 SHA-256 和钉的值不符"; exit 1; }
+          tar -xzf "$dir/pyyaml.tar.gz" -C "$dir" --strip-components=2 "pyyaml-$PYYAML_VERSION/lib/yaml"
+          rm -f "$dir/pyyaml.tar.gz"
+          [ -f "$dir/yaml/__init__.py" ] || { echo "::error::PyYAML 源码包里没有 lib/yaml"; exit 1; }
+          echo "SECURITY_PYDEPS=$dir" >> "$GITHUB_ENV"
+
+      - name: 新依赖闸（PR 上写进描述；npm / PyPI 首次发布满 24 小时；来源认不出的判无法核实）
+        env:
+          MODE: ${{ needs.prep.outputs.mode }}
+          BASE: ${{ needs.prep.outputs.base }}
+          HEAD_SHA: ${{ needs.prep.outputs.head }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 -I "$SECURITY_TOOL" deps
+
+  security:
+    name: security
+    needs: [prep, gitleaks, osv, zizmor, deps]
+    if: always()
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - name: 汇总
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MODE: ${{ needs.prep.outputs.mode }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          names = {"prep": "改动范围", "gitleaks": "gitleaks", "osv": "osv-scanner", "zizmor": "zizmor", "deps": "新依赖闸"}
+          # PR 上的 gitleaks 只提示，不计入红绿（推送 / 定时照常计入）
+          advisory = {"gitleaks"} if os.environ.get("MODE") == "pr" else set()
+          lines = ["## security 汇总", "", "| 检查 | 结果 |", "|---|---|"]
+          bad = []
+          for job, info in needs.items():
+              result = info.get("result", "unknown")
+              if job in advisory:
+                  lines.append(f"| {names.get(job, job)} | {result}（PR 上只提示，不计入） |")
+                  continue
+              lines.append(f"| {names.get(job, job)} | {result} |")
+              if result not in ("success", "skipped"):
+                  bad.append(names.get(job, job))
+          lines += ["", f"**不过：{'、'.join(bad)}**" if bad else "全部通过（跳过的不算红）。"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          if bad:
+              print(f"::error title=security::不过的检查：{'、'.join(bad)}")
+          sys.exit(1 if bad else 0)
+          PY
