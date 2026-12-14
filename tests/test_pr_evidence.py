@@ -44,7 +44,6 @@ GOOD = """## 目标
 
 
 class ParseTest(unittest.TestCase):
-    @unittest.skip("admission 自测：构造削弱测试，随后撤掉")
     def test_template_example_passes(self):
         res = pe.parse_body(template_example())
         self.assertEqual(res.errors, [])
