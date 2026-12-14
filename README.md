@@ -75,7 +75,7 @@ PR 上的 status、标签、artifact **都不能当部署依据**：`pull_reques
 
 1. 用默认分支上的代码（或钉死的本仓提交）里的 `admission.py`，不跑 PR 里的任何工作流、脚本；
 2. 被检查仓用完整克隆（不能是浅克隆或 `--filter=blob:none`），`--repo-dir` 指仓根或仓里任一子目录都行；
-3. 对要部署的提交重跑 `analyze`：`--base` 是上次已部署的提交（推进器自己记录的生产版本；首次接入时用这次推送前的默认分支提交，即 push 事件的 `before`），`--head` 是要部署的默认分支提交，这样 squash、merge、rebase 三种合并方式都覆盖；`--base-ref` / `--default-branch` 都写默认分支名（`--default-branch` 必须给，不给算没判完）；`--pr-body-file` 用这批 PR 合并时的描述，多个 PR 一起部署时每个描述各跑一遍，任一次不是 auto 就人工部署；
+3. 对要部署的提交重跑 `analyze`：`--base` 是上次已部署的提交（推进器自己记录的生产版本；首次接入时用这次推送前的默认分支提交，即 push 事件的 `before`），`--head` 是要部署的默认分支提交，这样 squash、merge、rebase 三种合并方式都覆盖；先核 `git merge-base --is-ancestor <base> <head>`，不成立（历史被改写、生产上跑的是不在默认分支上的提交）一律人工部署；`--base-ref` / `--default-branch` 都写默认分支名（`--default-branch` 必须给，不给算没判完）；`--pr-body-file` 用这批 PR 合并时的描述，多个 PR 一起部署时每个描述各跑一遍，任一次不是 auto 就人工部署；
 4. 只认 `tier == "auto"`、`complete == true`、`weakens_tests == false`、退出码 0；另外核 PR 的目标分支就是默认分支（JSON 里的 `base_ref` 等于 `default_branch`；目标分支不是默认分支的 PR 一律判 manual）。
 
 ```sh
