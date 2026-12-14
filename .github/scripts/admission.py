@@ -2,12 +2,13 @@
 """admission.yml（md5labs 各仓共用的自动部署准入检查）的判断逻辑。只用标准库，测试在 tests/test_admission.py。
 
 PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自报；改动、删除、跳过已有测试，降低阈值，改已上线迁移的，
-判「削弱测试」（weakens_tests），不准自动合并也不准自动部署。子命令：
+判「削弱测试」（weakens_tests），不准自动合并也不准自动部署；已有测试挪目录、测试运行器配置有改动的判 manual。子命令：
   analyze   比 base 和 head（按两者的 merge-base 算净改动），输出 JSON：
               {"tier": "auto"|"manual", "reasons": [...], "weakens_tests": bool,
                "weakening": [{"file", "kind", "detail"}], "complete": bool, ...}
             退出码：0 判完且没有削弱；1 判完、有削弱；2 没判完（git 出错、base 取不到、策略文件写错），此时一律 manual。
-  labels    按 analyze 的 JSON 维护 PR 标签 deploy:auto / deploy:manual / weakens-tests（标签不存在先建）。
+  publish   按 analyze 的 JSON 写 head 提交的 commit status（context admission，description 开头 auto / manual），
+            再维护 PR 标签 deploy:auto / deploy:manual / weakens-tests（标签不存在先建；PR head 已变就不动标签）。
 
 准入策略读 base 提交里的 .github/deploy-policy.yml（没有就用 DEFAULT_POLICY），PR 改不了判它自己的规则；
 PR 改了这个文件本身也判 manual。路径匹配规则见 glob_match。
@@ -16,6 +17,7 @@ PR 改了这个文件本身也判 manual。路径匹配规则见 glob_match。
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -116,6 +118,110 @@ COVERAGE_KEY_RE = re.compile(r"^(?:cov_fail_under|fail_under|min_coverage|minimu
                              r"coverage_min|threshold)$")
 TIMEOUT_KEY_RE = re.compile(r"^(?:timeout|\w+_timeout|timeout_\w+)$")
 PER_METRIC_KEYS = {"branches", "functions", "lines", "statements"}
+
+# 被收集的测试函数 / 用例：Python def test*、Go func Test* / Benchmark* / Fuzz* / Example*、JS it( / test( / specify(、
+# Rust #[test] / #[tokio::test]、Java / Kotlin / C# 的 @Test、[Test]、[Fact]
+TEST_CASE_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+test\w*\s*\("
+    r"|^\s*func\s+(?:\(\s*\w+\s+\*?\w+\s*\)\s*)?(?:Test|Benchmark|Fuzz|Example)\w*\s*\("
+    r"|(?<![\w.$])(?:it|test|specify)\s*\("
+    r"|#\[(?:\w+::)*test\]"
+    r"|@Test\b|\[(?:Test|Fact|Theory|TestMethod)\]"
+)
+
+# 测试运行器的专用配置：新增、改动、删除、改名都判 manual
+RUNNER_CONFIG_GLOBS = [
+    "pytest.ini", "conftest.py", ".coveragerc", "noxfile.py", "jest.config.*", "vitest.config.*", "vitest.workspace.*",
+    "playwright.config.*", "karma.conf.*", "cypress.config.*", "ava.config.*", ".mocharc*", ".nycrc*", ".c8rc*",
+    "codecov.yml", ".codecov.yml",
+]
+# 通用配置文件只看测试相关的部分：这几个看 [tool.pytest…] [tool.coverage…] [pytest] [tool:pytest] [coverage:…] [testenv…] [tox…] 节
+SECTIONED_CONFIG_GLOBS = ["pyproject.toml", "setup.cfg", "tox.ini"]
+_RUNNER_SECTION_RE = re.compile(r"^\s*\[\s*(?:tool\.pytest|tool\.coverage|tool:pytest|pytest\b|coverage\b|coverage:|"
+                                r"testenv|tox\b|tool\.tox)[^\]]*\]", re.IGNORECASE)
+# package.json 只看这些键和名字带 test / spec / e2e 的 scripts
+PACKAGE_RUNNER_KEYS = ("jest", "vitest", "mocha", "ava", "nyc", "c8", "playwright")
+JS_RUNNER_CONFIG_GLOBS = ["jest.config.*", "vitest.config.*", "vitest.workspace.*", "playwright.config.*", "karma.conf.*",
+                          "cypress.config.*", "ava.config.*", ".mocharc*"]
+
+# 收集 / 选择范围的设置：这些行新增或改动算 skip_added（范围变窄就等于跳过测试）
+SELECT_KEY_RE = re.compile(r"\b(?:testpaths|python_files|python_classes|python_functions|norecursedirs|"
+                           r"collect_ignore(?:_glob)?|testMatch|testRegex|testPathIgnorePatterns|modulePathIgnorePatterns|"
+                           r"testPathPattern|testNamePattern)\b")
+JS_SELECT_KEY_RE = re.compile(r"\b(?:include|exclude|spec|ignore|grep|grepInvert|testIgnore|testDir|testMatch|roots|files|"
+                              r"projects)\s*[:=]")
+SELECT_FLAG_RE = re.compile(r"(?<![\w-])(?:-k|-m|-t|-g|--ignore|--ignore-glob|--deselect|--grep|--grep-invert|--invert|"
+                            r"--testNamePattern|--testPathPattern|--testPathPatterns|--testPathIgnorePatterns|--exclude|"
+                            r"--project|-run|-skip|--skip|--spec)(?=[\s=\"',\]]|$)")
+RUNNER_WORD_RE = re.compile(r"\b(?:pytest|py\.test|addopts|jest|vitest|mocha|playwright|cypress|go\s+test|cargo\s+test|"
+                            r"nox|tox)\b")
+_PY_MODULE_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\s+-m\s+\S+")
+
+
+def count_test_cases(text: str) -> int:
+    return sum(len(TEST_CASE_RE.findall(line)) for line in code_lines(text))
+
+
+def runner_sections(text: str) -> str:
+    out, on = [], False
+    for line in text.splitlines():
+        if re.match(r"^\s*\[", line):
+            on = bool(_RUNNER_SECTION_RE.match(line))
+        if on:
+            out.append(line.rstrip())
+    return "\n".join(out)
+
+
+def package_runner_part(text: str) -> str | None:
+    """package.json 里测试相关的部分；解析不了返回 None（当作改了）。"""
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+    part = {k: data[k] for k in PACKAGE_RUNNER_KEYS if k in data}
+    part["scripts"] = {k: v for k, v in scripts.items() if re.search(r"test|spec|e2e", str(k), re.IGNORECASE)}
+    return json.dumps(part, sort_keys=True, ensure_ascii=False)
+
+
+def runner_config_changed(old: str | None, new: str | None, old_text: str | None, new_text: str | None) -> bool:
+    paths = [p for p in (old, new) if p]
+    if any(matches_any(p, RUNNER_CONFIG_GLOBS) for p in paths):
+        return old != new or (old_text or "") != (new_text or "")
+    if any(matches_any(p, SECTIONED_CONFIG_GLOBS) for p in paths):
+        return runner_sections(old_text or "") != runner_sections(new_text or "")
+    if any(_basename(p) == "package.json" for p in paths):
+        a, b = package_runner_part(old_text or ""), package_runner_part(new_text or "")
+        return a is None or b is None or a != b
+    return False
+
+
+def selection_lines(path: str, text: str) -> list[str]:
+    """测试配置里决定收集 / 选择哪些测试的行（去掉首尾空白）。专用运行器配置和测试相关的节里每行都看选择参数，
+    其余文件（Makefile、CI 工作流、package.json…）只看提到测试运行器的行；python -m 模块名先去掉，免得 -m 误判。"""
+    dedicated = matches_any(path, RUNNER_CONFIG_GLOBS)
+    js_cfg = matches_any(path, JS_RUNNER_CONFIG_GLOBS)
+    body = runner_sections(text) if matches_any(path, SECTIONED_CONFIG_GLOBS) else text
+    whole = dedicated or matches_any(path, SECTIONED_CONFIG_GLOBS)
+    out = []
+    for line in code_lines(body if whole else text):
+        s = line.strip()
+        if not s:
+            continue
+        flag_src = _PY_MODULE_RE.sub("", s)
+        if (SELECT_KEY_RE.search(s) or (js_cfg and JS_SELECT_KEY_RE.search(s))
+                or ((whole or RUNNER_WORD_RE.search(s)) and SELECT_FLAG_RE.search(flag_src))):
+            out.append(s)
+    return out
+
+
+def selection_changes(old: str | None, old_text: str, new: str, new_text: str) -> list[str]:
+    """新版里新增或改动过的收集 / 选择行（按行比，旧版没有一模一样的行就算）。"""
+    before = collections.Counter(selection_lines(old or new, old_text))
+    after = collections.Counter(selection_lines(new, new_text))
+    return list((after - before).elements())
 
 
 def code_lines(text: str):
@@ -419,9 +525,14 @@ def _weak(file: str, kind: str, detail: str) -> dict:
     return {"file": file, "kind": kind, "detail": detail}
 
 
-def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> list[dict]:
+def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> tuple[list[dict], list[str]]:
+    """返回 (削弱列表, 只判 manual 的理由)。"""
     tests, migrations = policy["test_globs"], policy["migration_globs"]
+    # 文件名规则（不带 / 且带 . 的 test_globs，如 test_*.py）：改名后不再匹配，运行器就不收集了
+    name_globs = [g for g in tests if "/" not in g and "." in g]
     out: list[dict] = []
+    moved: list[str] = []
+    runner_cfg: list[str] = []
     for status, old, new in changes:
         # 已上线的迁移（base 里已有）被改、删、挪走
         if old and matches_any(old, migrations) and status in ("M", "D", "R"):
@@ -430,10 +541,22 @@ def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> list[
 
         old_is_test = matches_any(old, tests)
         new_is_test = matches_any(new, tests)
-        if old_is_test and (status == "D" or (status == "R" and not new_is_test)):
-            detail = "已有测试文件被删除" if status == "D" else f"已有测试文件被挪出测试路径（到 {new}）"
-            out.append(_weak(old, "test_deleted", detail))
+        if old_is_test and status == "D":
+            out.append(_weak(old, "test_deleted", "已有测试文件被删除"))
             continue
+        if old_is_test and status == "R":
+            gone = None
+            if not new_is_test:
+                gone = f"已有测试文件被挪出测试路径（到 {new}）"
+            elif os.path.splitext(old)[1].lower() != os.path.splitext(new)[1].lower():
+                gone = f"已有测试文件改了扩展名（到 {new}），运行器可能不再收集"
+            elif matches_any(_basename(old), name_globs) and not matches_any(_basename(new), name_globs):
+                gone = f"已有测试文件改名（到 {new}）后不再匹配测试文件名规则，运行器不再收集"
+            if gone:
+                out.append(_weak(old, "test_deleted", gone))
+                continue
+            if os.path.dirname(old) != os.path.dirname(new):
+                moved.append(f"{old} → {new}")
 
         old_text = read_file(mb, old, cwd) if old else None
         new_text = read_file(head, new, cwd) if new else None
@@ -442,20 +565,50 @@ def find_weakening(changes, policy: dict, mb: str, head: str, cwd=None) -> list[
             a, b = count_assertions(old_text), count_assertions(new_text)
             if b < a:
                 out.append(_weak(new, "test_modified_assertion_removed", f"断言 {a} → {b}"))
-        # 跳过：已有测试文件和测试配置里跳过标记变多；新增文件只看 conftest（它能跳过已有测试）
-        skip_target = (old_is_test and new_is_test) or (status == "A" and new and new.rsplit("/", 1)[-1] == "conftest.py")
-        is_config = status != "A" and matches_any(new, TEST_CONFIG_GLOBS)
-        if (skip_target or is_config) and new_text is not None:
+            a, b = count_test_cases(old_text), count_test_cases(new_text)
+            if b < a:
+                out.append(_weak(new, "test_case_removed", f"测试函数 / 用例 {a} → {b}"))
+
+        # 测试运行器配置：新增、改动、删除一律判 manual（pyproject / setup.cfg / tox.ini 只看测试相关的节，package.json 只看测试相关的键）
+        cfg_path = new or old
+        if runner_config_changed(old, new, old_text, new_text):
+            runner_cfg.append(cfg_path)
+
+        # 跳过：已有测试文件里跳过标记变多；测试配置（含新增的）里跳过标记变多、或收集 / 选择范围的行有新增或改动
+        is_config = matches_any(new, TEST_CONFIG_GLOBS) or matches_any(new, RUNNER_CONFIG_GLOBS)
+        skip_target = (old_is_test and new_is_test) or is_config
+        if skip_target and new_text is not None:
+            notes = []
             a, b = count_skips(old_text or ""), count_skips(new_text)
             if b > a:
-                out.append(_weak(new, "skip_added", f"跳过标记 {a} → {b}"))
+                notes.append(f"跳过标记 {a} → {b}")
+            if is_config:
+                added = selection_changes(old, old_text or "", new, new_text)
+                if added:
+                    notes.append(f"收集 / 选择范围的设置新增或改动：{_clip(added[0])}"
+                                 + (f" 等 {len(added)} 行" if len(added) > 1 else ""))
+            if notes:
+                out.append(_weak(new, "skip_added", "；".join(notes)))
         # 阈值：已有的测试文件和测试配置文件（被删的配置文件也算）
         cfg_old = matches_any(old, TEST_CONFIG_GLOBS)
         if old_text is not None and ((old_is_test and new_is_test) or cfg_old):
             per_metric = matches_any(old, COVERAGE_CONFIG_GLOBS)
             for d in lowered_thresholds(old_text, new_text or "", per_metric=per_metric):
                 out.append(_weak(new or old, "threshold_lowered", d))
-    return out
+    reasons = []
+    if moved:
+        reasons.append(f"已有测试文件挪了目录：{_shorten(moved)}")
+    if runner_cfg:
+        reasons.append(f"改了测试运行器配置：{_shorten(runner_cfg)}")
+    return out, reasons
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def _clip(s: str, n: int = 80) -> str:
+    return s if len(s) <= n else s[:n] + "…"
 
 
 def analyze(base: str, head: str, pr_body: str | None, cwd=None) -> tuple[dict, int]:
@@ -490,7 +643,8 @@ def analyze(base: str, head: str, pr_body: str | None, cwd=None) -> tuple[dict, 
         if new_mig:
             reasons.append(f"新增迁移：{_shorten(new_mig)}")
 
-        weakening = find_weakening(changes, policy, mb, head_c, cwd)
+        weakening, notes = find_weakening(changes, policy, mb, head_c, cwd)
+        reasons.extend(notes)
         result["weakening"] = weakening
         result["weakens_tests"] = bool(weakening)
         if weakening:
@@ -665,25 +819,66 @@ def cmd_analyze(args) -> int:
     return rc
 
 
-def cmd_labels(args) -> int:
+STATUS_CONTEXT = "admission"
+
+
+def status_for(result: dict | None) -> tuple[str, str]:
+    """绑定 head 提交的 commit status：(state, description)。削弱测试或没判完是 failure，其余 success；
+    description 开头是 auto / manual，推进器按合并的那个提交核对它，不只看标签。"""
+    if not result:
+        return "failure", "manual incomplete"
+    tier = "auto" if result.get("tier") == "auto" and result.get("complete") else "manual"
+    desc = tier + (" weakens-tests" if result.get("weakens_tests") else "") + ("" if result.get("complete") else " incomplete")
+    bad = result.get("weakens_tests") or not result.get("complete")
+    return ("failure" if bad else "success"), desc
+
+
+def publish(result: dict | None, *, repo: str, pr: str, head_sha: str, token: str, api_url: str, target_url: str = "",
+            call=github_api) -> list[str] | None:
+    """先把判定写成 head_sha 上的 commit status（context admission），再维护 PR 标签。
+    打标签前重新取 PR：head 已经不是这次判定的提交（判定期间又推了新提交）就不动标签，返回 None，留给新提交那次运行。"""
+    state, desc = status_for(result)
+    payload = {"state": state, "context": STATUS_CONTEXT, "description": desc[:140]}
+    if target_url:
+        payload["target_url"] = target_url
+    status, body = call("POST", f"{api_url}/repos/{repo}/statuses/{head_sha}", token, payload)
+    if status != 201:
+        raise AdmissionError(f"写 commit status 失败：HTTP {status} {body}")
+    status, body = call("GET", f"{api_url}/repos/{repo}/pulls/{pr}", token)
+    if status != 200 or not isinstance(body, dict):
+        raise AdmissionError(f"取 PR #{pr} 失败：HTTP {status}")
+    current_head = (body.get("head") or {}).get("sha")
+    if current_head != head_sha:
+        return None
+    return sync_labels(labels_for(result), repo=repo, pr=pr, token=token, api_url=api_url, call=call)
+
+
+def cmd_publish(args) -> int:
     result = None
     try:
         with open(args.result, encoding="utf-8") as fh:
             result = json.load(fh)
     except (OSError, ValueError) as e:
-        print(f"::error title=admission::读不到判定结果 {esc_data(args.result)}（{esc_data(e)}），按人工部署打标签", flush=True)
+        print(f"::error title=admission::读不到判定结果 {esc_data(args.result)}（{esc_data(e)}），按人工部署处理", flush=True)
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     repo, pr = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("PR_NUMBER", "")
+    head_sha = os.environ.get("HEAD_SHA", "")
     api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-    if not (token and repo and re.fullmatch(r"\d+", pr)):
-        print("::error title=admission::缺 GITHUB_TOKEN / GITHUB_REPOSITORY / PR_NUMBER，没法维护标签", flush=True)
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    target_url = f"{server}/{repo}/actions/runs/{run_id}" if run_id else ""
+    if not (token and repo and re.fullmatch(r"\d+", pr) and re.fullmatch(r"[0-9a-f]{40}", head_sha)):
+        print("::error title=admission::缺 GITHUB_TOKEN / GITHUB_REPOSITORY / PR_NUMBER / HEAD_SHA，没法写状态和标签", flush=True)
         return 1
     try:
-        now = sync_labels(labels_for(result), repo=repo, pr=pr, token=token, api_url=api_url)
+        now = publish(result, repo=repo, pr=pr, head_sha=head_sha, token=token, api_url=api_url, target_url=target_url)
     except AdmissionError as e:
         print(f"::error title=admission::{esc_data(e)}", flush=True)
         return 1
-    print(f"PR #{pr} 的准入标签：{', '.join(now)}")
+    if now is None:
+        print(f"::notice title=admission::PR #{pr} 的 head 已不是 {head_sha}，只写了这个提交的 commit status，标签留给新提交那次运行")
+    else:
+        print(f"{head_sha} 的 commit status 已写；PR #{pr} 的准入标签：{', '.join(now)}")
     return 0 if result is not None else 1
 
 
@@ -697,9 +892,10 @@ def main(argv=None) -> int:
     a.add_argument("--out", help="JSON 另写一份到这个文件")
     a.add_argument("--summary", action="store_true", help="写 job summary 和 annotation（在 Actions 里用）")
     a.set_defaults(func=cmd_analyze)
-    lb = sub.add_parser("labels", help="按判定 JSON 维护 PR 标签（环境变量 GITHUB_TOKEN、GITHUB_REPOSITORY、PR_NUMBER）")
+    lb = sub.add_parser("publish", help="按判定 JSON 写 head 提交的 commit status、维护 PR 标签"
+                                        "（环境变量 GITHUB_TOKEN、GITHUB_REPOSITORY、PR_NUMBER、HEAD_SHA）")
     lb.add_argument("--result", required=True)
-    lb.set_defaults(func=cmd_labels)
+    lb.set_defaults(func=cmd_publish)
     args = ap.parse_args(argv)
     return args.func(args)
 

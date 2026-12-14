@@ -18,6 +18,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # admission 要给 PR 打准入标签
+      statuses: write # admission 要把判定写成 head 提交的 commit status
     uses: ./.github/workflows/admission.yml
     with:
       runs-on: '"ubuntu-latest"'

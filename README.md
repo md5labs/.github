@@ -39,6 +39,8 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 - 碰了高风险路径（计费、支付、权限、删除等，`high_risk_globs`）或部署相关文件（部署脚本、容器和 k8s 清单、Caddy、`.env.example`、CI 配置等，`deploy_globs`）；
 - 新增迁移（`migration_globs`）；
 - 削弱测试（见下表）；
+- 已有测试文件挪了目录（同目录改名、扩展名和文件名规则都没变的不算）；
+- 测试运行器配置有新增、改动或删除：pytest.ini、conftest.py、jest / vitest / playwright / mocha / karma 等的配置文件、.coveragerc 等整文件算，pyproject.toml / setup.cfg / tox.ini 只看 pytest、coverage、tox 的节，package.json 只看 jest / vitest / mocha 等键和名字带 test / spec / e2e 的 scripts；
 - 改了准入策略 `.github/deploy-policy.yml` 本身，或该仓策略里 `manual_only: true`；
 - PR 描述里「风险档 / 迁移 / 新环境变量」三项有一项不是「无」，或找不到（当未声明）。认得 `风险档：无`、`- **迁移**: 无`、表格 `| 新环境变量 | 无 |`、标题下一行写「无」等写法，HTML 注释里的不算；
 - 没判完：git 出错、base 在本地取不到（浅克隆）、策略文件写错。此时 job 红，不报绿。
@@ -47,9 +49,10 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 
 | kind | 什么时候算 |
 |---|---|
-| `test_deleted` | base 里已有的测试文件被删，或被挪出测试路径 |
+| `test_deleted` | base 里已有的测试文件被删、被挪出测试路径、改了扩展名，或改名后不再匹配测试文件名规则（如 `test_*.py` 改成 `checks.py`） |
 | `test_modified_assertion_removed` | 已有测试文件里断言总数变少（注释掉也算）；改测试名、挪位置、加测试不算 |
-| `skip_added` | 已有测试文件或测试配置里跳过标记变多：pytest 的 skip / skipif / xfail、unittest.skip、`it.skip`、`xit`、`.only`、Go 的 `t.Skip`、Rust 的 `#[ignore]`、`collect_ignore`、`--deselect` / `--ignore` 等；新增的 conftest.py 也查 |
+| `test_case_removed` | 已有测试文件里被收集的测试函数 / 用例变少（Python `def test*`、JS `it(` / `test(`、Go `func Test*`、Rust `#[test]`、`@Test` 等） |
+| `skip_added` | 已有测试文件或测试配置里跳过标记变多：pytest 的 skip / skipif / xfail、unittest.skip、`it.skip`、`xit`、`.only`、Go 的 `t.Skip`、Rust 的 `#[ignore]`、`collect_ignore`、`--deselect` / `--ignore` 等；新增的 conftest.py 也查；测试配置（含新增的）里决定收集 / 选择范围的行（`testpaths`、`python_files`、pytest 的 `-k` / `-m`、`--ignore` / `--deselect`、jest 的 `testMatch` / `testPathIgnorePatterns`、vitest 等配置的 `include` / `exclude` 等）有新增或改动也算 |
 | `threshold_lowered` | 测试文件和测试配置（pyproject、pytest.ini、package.json、jest / vitest 配置、Makefile、CI 工作流等）里覆盖率阈值（`fail_under`、`--cov-fail-under`、jest 的 lines / branches 等）、`threshold`、超时阈值的数字变小；覆盖率阈值整个删掉也算 |
 | `migration_modified` | base 里已有的迁移文件被改、被删、被挪走 |
 
@@ -57,9 +60,10 @@ PR 合并后能不能自动部署，由机器从 diff 判定，不靠作者自�
 
 ### 标签和红绿
 
-- PR 标签：`deploy:auto` 或 `deploy:manual`，削弱测试另加 `weakens-tests`；标签不存在时自动建，不该有的自动去掉。
+- commit status：判定写成 PR head 提交上的 status，context `admission`，description 开头是 `auto` 或 `manual`（削弱测试再加 `weakens-tests`，没判完加 `incomplete`，这两种 state 是 failure）。推进器按要部署的那个提交核对它，不只看标签。
+- PR 标签：`deploy:auto` 或 `deploy:manual`，削弱测试另加 `weakens-tests`；标签不存在时自动建，不该有的自动去掉。打标签前重新取 PR，head 已经不是这次判定的提交就不动标签；同一个 PR 的旧运行会被取消。
 - 削弱测试、或没判完时 job 红；只是 `deploy:manual` 不红。这项检查要不要进各仓的 gate，由各仓自己定。
-- 只用 `GITHUB_TOKEN`，权限 `contents: read` + `pull-requests: write`；脚本按本工作流自己的提交取，PR 改不了判它的脚本。
+- 只用 `GITHUB_TOKEN`，权限 `contents: read` + `pull-requests: write`（标签）+ `statuses: write`（commit status）；脚本按本工作流自己的提交取，PR 改不了判它的脚本。
 
 ### 准入策略 `.github/deploy-policy.yml`（可选）
 
@@ -103,6 +107,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # 打准入标签
+      statuses: write # 把判定写成 head 提交的 commit status
     uses: md5labs/.github/.github/workflows/admission.yml@<提交 SHA>
     with:
       runs-on: '"ubuntu-latest"' # 和本仓 CI 一样的 runner 标签（JSON 字符串）

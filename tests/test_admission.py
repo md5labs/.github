@@ -247,7 +247,8 @@ class SkipAddedTest(RepoCase):
         base = self.repo.commit("spec")
         self.repo.write("web/app.spec.ts", spec.replace("  it('b'", "  " + SKIP_JS + "('b'"))
         result, _ = self.judge(base=base)
-        self.assertEqual(self.kinds(result), ["skip_added"])
+        # it( 变成跳过：跳过标记多了一个，被收集的用例也少了一个
+        self.assertEqual(self.kinds(result), ["skip_added", "test_case_removed"])
 
     def test_go_skip_is_weakening(self):
         go = "package x\n\nfunc TestA(t *testing.T) {\n\tif 1 != 1 {\n\t\tt.Fatal(\"x\")\n\t}\n}\n"
@@ -475,11 +476,14 @@ class CliTest(RepoCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["tier"], "auto")
 
-    def test_labels_without_token_fails(self):
+    def test_publish_without_token_or_sha_fails(self):
         res = self.tmp / "r.json"
         res.write_text(json.dumps({"tier": "auto", "complete": True}))
-        env = {k: "" for k in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REPOSITORY", "PR_NUMBER")}
-        p = self.run_cli("labels", "--result", str(res), env=env)
+        env = {k: "" for k in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REPOSITORY", "PR_NUMBER", "HEAD_SHA")}
+        p = self.run_cli("publish", "--result", str(res), env=env)
+        self.assertEqual(p.returncode, 1)
+        p = self.run_cli("publish", "--result", str(res),
+                         env={**env, "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r", "PR_NUMBER": "1", "HEAD_SHA": "main"})
         self.assertEqual(p.returncode, 1)
 
 
@@ -552,6 +556,159 @@ class LabelsTest(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, io.BytesIO(b'{"message": "Not Found"}'))
 
         self.assertEqual(adm.github_api("GET", "https://api/x", "t", opener=opener), (404, {"message": "Not Found"}))
+
+
+# ---------------------------------------------------------------- 改名 / 挪动、用例数、测试运行器配置
+
+class RenameMoveTest(RepoCase):
+    def test_moving_test_to_other_directory_is_manual(self):
+        self.repo.mv("tests/test_math.py", "tests/unit/test_math.py")
+        result, rc = self.judge()
+        self.assertEqual(result["weakening"], [])
+        self.assertEqual(result["tier"], "manual")
+        self.assertIn("已有测试文件挪了目录：tests/test_math.py → tests/unit/test_math.py", "\n".join(result["reasons"]))
+        self.assertEqual(rc, 0)
+
+    def test_changing_extension_is_weakening(self):
+        self.repo.mv("tests/test_math.py", "tests/test_math.py.bak")
+        result, _ = self.judge()
+        self.assertEqual(self.kinds(result), ["test_deleted"])
+        self.assertIn("扩展名", result["weakening"][0]["detail"])
+
+    def test_renaming_to_uncollected_name_is_weakening(self):
+        self.repo.mv("tests/test_math.py", "tests/math_checks.py")
+        result, _ = self.judge()
+        self.assertEqual(self.kinds(result), ["test_deleted"])
+        self.assertIn("文件名规则", result["weakening"][0]["detail"])
+
+    def test_renaming_in_same_directory_keeping_collection_is_fine(self):
+        self.repo.mv("tests/test_math.py", "tests/test_arith.py")
+        result, _ = self.judge()
+        self.assertEqual((result["weakening"], result["tier"]), ([], "auto"))
+
+
+class TestCaseRemovedTest(RepoCase):
+    def test_uncollected_function_is_weakening_even_if_assertions_stay(self):
+        self.repo.write("tests/test_math.py", PY_TEST.replace("def test_sub", "def check_sub"))
+        result, _ = self.judge()
+        self.assertEqual(self.kinds(result), ["test_case_removed"])
+        self.assertIn("2 → 1", result["weakening"][0]["detail"])
+
+    def test_counts_across_languages(self):
+        self.assertEqual(adm.count_test_cases("func TestA(t *testing.T) {}\nfunc helper() {}\nfunc BenchmarkB(b *testing.B) {}\n"), 2)
+        self.assertEqual(adm.count_test_cases("describe('x', () => {\n  it('a', f)\n  test('b', f)\n  " + SKIP_JS + "('c', f)\n})\n"), 2)
+        self.assertEqual(adm.count_test_cases("#[test]\nfn a() {}\n#[tokio::test]\nasync fn b() {}\n"), 2)
+        self.assertEqual(adm.count_test_cases("class T:\n    def test_a(self):\n        pass\n    async def test_b(self):\n        pass\n"), 2)
+
+
+class RunnerConfigTest(RepoCase):
+    def test_new_runner_config_is_manual(self):
+        self.repo.write("pytest.ini", "[pytest]\naddopts = -q\n")
+        result, rc = self.judge()
+        self.assertEqual(result["weakening"], [])
+        self.assertEqual(result["tier"], "manual")
+        self.assertIn("改了测试运行器配置：pytest.ini", "\n".join(result["reasons"]))
+        self.assertEqual(rc, 0)
+
+    def test_new_runner_config_narrowing_selection_is_weakening(self):
+        for name, text in (("pytest.ini", "[pytest]\naddopts = -q -k 'not slow'\n"),
+                           ("pytest.ini", "[pytest]\ntestpaths = tests/fast\n"),
+                           ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = [\n  \"-m\", \"not slow\",\n]\n"),
+                           ("vitest.config.ts", "export default { test: { exclude: ['tests/slow/**'] } }\n")):
+            with self.subTest(name=name, text=text):
+                self.repo.write(name, text)
+                result, _ = self.judge()
+                self.assertEqual(self.kinds(result), ["skip_added"])
+                self.repo.rm(name)
+
+    def test_pyproject_change_outside_test_sections_is_not_runner_config(self):
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\ndependencies = []\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+        base = self.repo.commit("pyproject")
+        self.repo.write("pyproject.toml", "[project]\nname = 'x'\ndependencies = ['requests']\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual((result["weakening"], result["tier"]), ([], "auto"))
+
+    def test_pyproject_testpaths_change_is_manual_and_weakening(self):
+        self.repo.write("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+        base = self.repo.commit("pyproject")
+        self.repo.write("pyproject.toml", "[tool.pytest.ini_options]\ntestpaths = ['tests/unit']\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(self.kinds(result), ["skip_added"])
+        self.assertIn("改了测试运行器配置：pyproject.toml", "\n".join(result["reasons"]))
+
+    def test_package_json_test_script_change(self):
+        self.repo.write("package.json", json.dumps({"dependencies": {"a": "1"}, "scripts": {"test": "jest", "build": "tsc"}}, indent=2))
+        base = self.repo.commit("pkg")
+        self.repo.write("package.json", json.dumps({"dependencies": {"a": "2"}, "scripts": {"test": "jest", "build": "tsc -b"}}, indent=2))
+        result, _ = self.judge(base=base)
+        self.assertEqual((result["weakening"], result["tier"]), ([], "auto"))
+        self.repo.write("package.json", json.dumps({"dependencies": {"a": "1"},
+                                                    "scripts": {"test": "jest --testPath" + "IgnorePatterns=slow", "build": "tsc"}}, indent=2))
+        result, _ = self.judge(base=base)
+        self.assertEqual(self.kinds(result), ["skip_added"])
+        self.assertIn("改了测试运行器配置：package.json", "\n".join(result["reasons"]))
+
+    def test_makefile_selection_flags(self):
+        self.repo.write("Makefile", "test:\n\tpytest -q\n")
+        base = self.repo.commit("make")
+        self.repo.write("Makefile", "test:\n\tpython -m pytest -q\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(result["weakening"], [])  # python -m 不算 -m 选择
+        self.repo.write("Makefile", "test:\n\tpython -m pytest -q --de" + "select=tests/test_math.py::test_sub\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(self.kinds(result), ["skip_added"])
+
+    def test_workflow_commit_message_flag_is_not_selection(self):
+        self.repo.write(".github/workflows/ci.yml", "jobs:\n  a:\n    steps:\n      - run: pytest\n")
+        base = self.repo.commit("wf")
+        self.repo.write(".github/workflows/ci.yml", "jobs:\n  a:\n    steps:\n      - run: pytest\n      - run: git commit -m x\n")
+        result, _ = self.judge(base=base)
+        self.assertEqual(result["weakening"], [])
+
+
+# ---------------------------------------------------------------- commit status + 标签（绑定 head）
+
+HEAD = "a" * 40
+
+
+class PublishTest(unittest.TestCase):
+    def api(self, pr_head):
+        return FakeApi({
+            ("POST", f"/statuses/{HEAD}"): (201, {}),
+            ("GET", "/pulls/7"): (200, {"head": {"sha": pr_head}}),
+            ("GET", "/labels/deploy%3Aauto"): (200, {}),
+            ("POST", "/issues/7/labels"): (200, [{"name": "deploy:auto"}]),
+        })
+
+    def test_status_is_written_and_labels_follow_when_head_unchanged(self):
+        api = self.api(HEAD)
+        now = adm.publish({"tier": "auto", "complete": True}, repo="o/r", pr="7", head_sha=HEAD, token="t",
+                          api_url="https://api", target_url="https://run", call=api)
+        self.assertEqual(now, ["deploy:auto"])
+        self.assertEqual(api.calls[0], ("POST", f"/statuses/{HEAD}",
+                                        {"state": "success", "context": "admission", "description": "auto",
+                                         "target_url": "https://run"}))
+
+    def test_labels_untouched_when_head_moved(self):
+        api = self.api("b" * 40)
+        now = adm.publish({"tier": "auto", "complete": True}, repo="o/r", pr="7", head_sha=HEAD, token="t",
+                          api_url="https://api", call=api)
+        self.assertIsNone(now)
+        self.assertEqual([c[0:2] for c in api.calls], [("POST", f"/statuses/{HEAD}"), ("GET", "/pulls/7")])
+
+    def test_status_for(self):
+        self.assertEqual(adm.status_for({"tier": "auto", "complete": True}), ("success", "auto"))
+        self.assertEqual(adm.status_for({"tier": "manual", "complete": True}), ("success", "manual"))
+        self.assertEqual(adm.status_for({"tier": "manual", "complete": True, "weakens_tests": True}),
+                         ("failure", "manual weakens-tests"))
+        self.assertEqual(adm.status_for({"tier": "manual", "complete": False}), ("failure", "manual incomplete"))
+        self.assertEqual(adm.status_for(None), ("failure", "manual incomplete"))
+
+    def test_status_failure_raises(self):
+        api = FakeApi({("POST", f"/statuses/{HEAD}"): (403, {"message": "no"})})
+        with self.assertRaises(adm.AdmissionError):
+            adm.publish({"tier": "auto", "complete": True}, repo="o/r", pr="7", head_sha=HEAD, token="t",
+                        api_url="https://api", call=api)
 
 
 if __name__ == "__main__":
