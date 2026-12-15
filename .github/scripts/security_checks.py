@@ -10,9 +10,10 @@ cwd 是被检查仓的检出目录。子命令：
                 不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）；
                 推送改了仓根 .gitleaks.toml / .gitleaksignore 的按推送前的版本扫，并判红要人工确认
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
-  zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红
+  zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红；.github/security-exemptions.toml 里写明理由的
+                （规则, 文件）放行，全量读默认分支上的版本，PR / 推送读 base 的版本
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
-参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
+参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、DEFAULT_BRANCH、EVENT、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
 """
 
 from __future__ import annotations
@@ -119,7 +120,8 @@ def changed_files(base: str, head: str, cwd=None) -> list[str]:
 # ---------------------------------------------------------------- AI 配置 / 扫描器配置
 
 # 扫描器会从被扫的仓里读的配置（任何目录都算：osv-scanner.toml 按锁文件所在目录找）。PR 上一律换回 base 的版本。
-SCANNER_CONFIG_NAMES = frozenset({".gitleaks.toml", ".gitleaksignore", "osv-scanner.toml", "zizmor.yml", "zizmor.yaml"})
+SCANNER_CONFIG_NAMES = frozenset({".gitleaks.toml", ".gitleaksignore", "osv-scanner.toml", "zizmor.yml", "zizmor.yaml",
+                                  "security-exemptions.toml"})
 
 
 def is_scanner_config(path: str) -> bool:
@@ -567,9 +569,10 @@ def cmd_gitleaks() -> int:
                 lines.append(f"| {md_code(l.get('File', ''))} | {l.get('StartLine', '')} | {md_code(l.get('RuleID', ''))} |")
             if len(leaks) > 300:
                 lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} |")
-            for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
-                annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
+        # 位置总是写进 annotation（文件:行、规则），不受 summary-detail 影响：不然判红了只能本地复现才知道是哪几行
+        for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
+            annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
         lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(note + lines)
@@ -747,15 +750,87 @@ def zizmor_primary(f: dict) -> tuple[str, int]:
     return "", 0
 
 
+# --collect=all：不按 .gitignore 跳过文件；--strict-collection：语法 / schema 错的文件直接报错（判红），不是警告后跳过；
+# --no-ignores：行内 # zizmor: ignore 由 PR 自己写，不算数（配置文件里的 ignore 规则也一并不认）。
+# 要放行的只认 EXEMPTIONS_PATH，且从可信的提交读（见 exemptions_ref）
+ZIZMOR_ARGS = ("zizmor", "--offline", "--no-exit-codes", "--collect=all", "--strict-collection", "--no-ignores",
+               "--format", "json", ".")
+
+
+def run_zizmor() -> subprocess.CompletedProcess:
+    return subprocess.run(list(ZIZMOR_ARGS), capture_output=True, text=True)
+
+
+# 豁免文件：每条 [[zizmor]] 写 rule（zizmor 规则名）、file（仓根起的路径）、reason（为什么可以放行），三项都必填。
+# 只放行列出的（规则, 文件），不按严重度、不按目录。缺项、多出认不出的键、格式错都判红。
+EXEMPTIONS_PATH = ".github/security-exemptions.toml"
+EXEMPTION_KEYS = ("rule", "file", "reason")
+
+
+def exemptions_ref(mode: str, base: str, default_branch: str, event: str, cwd=None) -> str | None:
+    """读豁免文件用哪个提交。PR / 推送用 base：PR 自己加的、推送带进来的豁免这次都不算数。
+    全量用默认分支（检出是 fetch-depth: 0，远端分支都在 refs/remotes/origin/ 下），手动在别的分支上跑也只认默认分支上的；
+    定时只在默认分支上跑，取不到默认分支名时用检出的提交。都定不下来返回 None：不用豁免，只会更严。"""
+    if mode != "full":
+        return base
+    if default_branch:
+        ref = f"refs/remotes/origin/{default_branch}"
+        if subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=cwd,
+                          capture_output=True).returncode == 0:
+            return ref
+    if event == "schedule":
+        return "HEAD"
+    return None
+
+
+def has_exemptions_file(ref: str, cwd=None) -> bool:
+    return bool(git("ls-tree", "-z", "--full-tree", ref, "--", EXEMPTIONS_PATH, cwd=cwd).strip(b"\0"))
+
+
+def load_exemptions(ref: str, cwd=None) -> tuple[list[dict], list[str]]:
+    """读 ref 上的豁免文件，返回（有效条目, 问题）。没有这个文件就是（[], []）。问题每条都判红；
+    有问题的条目不生效，其余条目照常生效。git 读不了（ref 或对象不在本地）抛 CalledProcessError。"""
+    listing = git("ls-tree", "-z", "--full-tree", ref, "--", EXEMPTIONS_PATH, cwd=cwd).decode("utf-8", "replace").strip("\0")
+    if not listing:
+        return [], []
+    mode_, kind, obj = listing.split("\t", 1)[0].split()
+    if kind != "blob" or mode_ not in ("100644", "100755"):
+        return [], [f"{EXEMPTIONS_PATH} 不是普通文件（{mode_} {kind}），豁免一条都不生效"]
+    try:
+        doc = tomllib.loads(git("cat-file", "blob", obj, cwd=cwd).decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return [], [f"{EXEMPTIONS_PATH} 不是合法的 UTF-8 TOML（{e}），豁免一条都不生效"]
+    problems = []
+    unknown = sorted(set(doc) - {"zizmor"})
+    if unknown:
+        problems.append(f"{EXEMPTIONS_PATH} 里有认不出的键：{', '.join(unknown)}（只认 [[zizmor]]）")
+    items = doc.get("zizmor", [])
+    if not isinstance(items, list):
+        problems.append(f"{EXEMPTIONS_PATH} 里 zizmor 要写成 [[zizmor]] 条目")
+        items = []
+    entries = []
+    for n, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            problems.append(f"{EXEMPTIONS_PATH} 第 {n} 条 [[zizmor]] 不是表")
+            continue
+        missing = [k for k in EXEMPTION_KEYS if not isinstance(it.get(k), str) or not it[k].strip()]
+        extra = sorted(set(it) - set(EXEMPTION_KEYS))
+        if missing or extra:
+            what = "、".join(([f"缺 {'、'.join(missing)}（必填、不能为空）"] if missing else [])
+                            + ([f"认不出的键 {', '.join(extra)}"] if extra else []))
+            problems.append(f"{EXEMPTIONS_PATH} 第 {n} 条 [[zizmor]]（rule={it.get('rule')!r}，file={it.get('file')!r}）{what}，这条不生效")
+            continue
+        path = it["file"].strip()
+        path = path[2:] if path.startswith("./") else path
+        entries.append({"n": n, "rule": it["rule"].strip(), "file": path, "reason": " ".join(it["reason"].split()), "hits": 0})
+    return entries, problems
+
+
 def cmd_zizmor() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
     out = reports_dir()
-    # --collect=all：不按 .gitignore 跳过文件；--strict-collection：语法 / schema 错的文件直接报错（判红），不是警告后跳过；
-    # --no-ignores：行内 # zizmor: ignore 由 PR 自己写，不算数（配置文件里的 ignore 规则也一并不认）
-    p = subprocess.run(["zizmor", "--offline", "--no-exit-codes", "--collect=all", "--strict-collection", "--no-ignores",
-                        "--format", "json", "."],
-                       capture_output=True, text=True)
+    p = run_zizmor()
     with open(os.path.join(out, "zizmor.json"), "w") as fh:
         fh.write(p.stdout)
     with open(os.path.join(out, "zizmor.log"), "w") as fh:
@@ -767,25 +842,57 @@ def cmd_zizmor() -> int:
         return 1
     findings = json.loads(p.stdout)  # 带 ignored 标记的也照样计入
     changed = None if mode == "full" else set(changed_files(base, head))
+    ex_ref = exemptions_ref(mode, base, os.environ.get("DEFAULT_BRANCH", ""), os.environ.get("EVENT", ""))
+    entries, ex_problems, ex_note = [], [], None
+    if ex_ref is None:
+        if has_exemptions_file("HEAD"):
+            ex_note = "取不到默认分支，这次不用豁免文件（只会更严）"
+            annotate("warning", ex_note, file=EXEMPTIONS_PATH, title="zizmor 豁免")
+    else:
+        try:
+            entries, ex_problems = load_exemptions(ex_ref)
+        except subprocess.CalledProcessError as e:
+            ex_problems = [f"读 {ex_ref} 上的 {EXEMPTIONS_PATH} 失败：{(e.stderr or b'').decode('utf-8', 'replace').strip()[-300:]}"]
+    exempt_by = {(e["rule"], e["file"]): e for e in reversed(entries)}  # 同一（规则, 文件）写了多条，记在第一条上
     rows = []
     for f in findings:
         path, row = zizmor_primary(f)
         sev = f.get("determinations", {}).get("severity", "Unknown")
-        blocks = sev == "High" and (changed is None or path in changed)
-        rows.append({"ident": f.get("ident", "?"), "desc": f.get("desc", ""), "sev": sev,
+        ident = f.get("ident", "?")
+        ex = exempt_by.get((ident, path))
+        if ex:
+            ex["hits"] += 1
+        blocks = sev == "High" and (changed is None or path in changed) and not ex
+        rows.append({"ident": ident, "desc": f.get("desc", ""), "sev": sev, "exempt": bool(ex),
                      "conf": f.get("determinations", {}).get("confidence", ""), "path": path, "row": row, "blocks": blocks})
     blocking = [r for r in rows if r["blocks"]]
-    others = [r for r in rows if not r["blocks"]]
+    exempted = [r for r in rows if r["exempt"]]
+    others = [r for r in rows if not r["blocks"] and not r["exempt"]]
     scope = "全量" if mode == "full" else "改到的 .github 文件里的 high 才变红"
-    lines = ["## zizmor", "", f"范围：{scope}。发现 {len(rows)} 条，变红 {len(blocking)} 条。", ""]
+    lines = ["## zizmor", "", f"范围：{scope}。发现 {len(rows)} 条，变红 {len(blocking)} 条"
+             + (f"，按豁免文件放行 {len(exempted)} 条" if entries or ex_problems else "") + "。", ""]
     if blocking and not detail and mode == "full":
         cnt = collections.Counter(r["ident"] for r in blocking)
-        lines += ["变红的（只写数量和类型）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
+        lines += ["变红的（只写数量和类型，位置见 annotation）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
     elif blocking:
         lines += ["| 文件 | 行 | 规则 | 说明 | 把握 |", "|---|---|---|---|---|"]
         for r in blocking:
             lines.append(f"| {md_code(r['path'])} | {r['row']} | {r['ident']} | {r['desc']} | {r['conf']} |")
-            annotate("error", f"{r['desc']}（high）", file=r["path"], line=r["row"], title=f"zizmor {r['ident']}")
+        lines.append("")
+    # 判红的总是写 annotation（文件:行、规则），不受 summary-detail 影响：不然只能本地复现才知道是哪几行
+    for r in blocking:
+        annotate("error", f"{r['desc']}（high）", file=r["path"], line=r["row"], title=f"zizmor {r['ident']}")
+    for msg in ex_problems:
+        annotate("error", msg, file=EXEMPTIONS_PATH, title="zizmor 豁免")
+    if ex_note:
+        lines += [f"**{ex_note}**", ""]
+    if entries or ex_problems:
+        src = "默认分支" if mode == "full" else "base"
+        lines += [f"豁免（{md_code(EXEMPTIONS_PATH)}，读的是{src}上的版本）：", ""]
+        lines += [f"- **判红：{md_code(m)}**" for m in ex_problems]
+        if entries:
+            lines += ([""] if ex_problems else []) + ["| 规则 | 文件 | 理由 | 放行条数 |", "|---|---|---|---|"]
+            lines += [f"| {md_code(e['rule'])} | {md_code(e['file'])} | {md_code(e['reason'])} | {e['hits']} |" for e in entries]
         lines.append("")
     if others:
         cnt = collections.Counter((r["sev"], r["ident"]) for r in others)
@@ -799,7 +906,7 @@ def cmd_zizmor() -> int:
             lines += [f"| {md_code(r['path'])} | {r['row']} | {r['sev']} | {r['ident']} |" for r in others[:300]]
             lines += ["", "</details>", ""]
     write_summary(lines)
-    return 1 if blocking else 0
+    return 1 if blocking or ex_problems else 0
 
 
 # ---------------------------------------------------------------- 新依赖闸：解析锁文件、判来源

@@ -146,3 +146,26 @@ jobs:
 ```
 
 本地或推进器怎么跑 `analyze` 见上面「消费方」一节。
+
+## 安全检查（security）
+
+规则全文在 `.github/workflows/security.yml` 开头的注释里。这里只写各仓要自己写的文件。
+
+### zizmor 豁免 `.github/security-exemptions.toml`（可选）
+
+zizmor 不认行内 `# zizmor: ignore`，也不认 `zizmor.yml` 里的 ignore 规则（这两样 PR 自己就能写）。确实要保留的写法
+（比如 `workflow_run` / `issue_comment` 触发的工作流照标准安全写法写了、仍被 `dangerous-triggers` 报出来），写进仓里的
+`.github/security-exemptions.toml`（只认这一个路径），每条写清理由：
+
+```toml
+[[zizmor]]
+rule = "dangerous-triggers"            # zizmor 的规则名（报告里的 ident）
+file = ".github/workflows/deploy.yml"  # 从仓根起的路径
+reason = "只读上一个工作流的 artifact，不检出、不执行 PR 的代码；令牌只有 contents: read"
+```
+
+- 只放行列出的（规则, 文件）这一对：同一文件里别的规则、别的文件里的同一规则照常判。
+- `rule`、`file`、`reason` 三项都必填、不能为空，不许有别的键；缺项、写错格式的条目不生效，而且这一条本身判红（error annotation 指向豁免文件）。
+- 读哪一版：全量 / 定时读默认分支上的版本（手动在别的分支上跑也一样）；PR 和推送读 base 的版本，PR 自己加或改的豁免在这个 PR 上不算数，合进默认分支后才生效。
+- 放行了几条、每条命中几处写在 summary 的 zizmor 一节里；命中 0 处的条目说明已经用不上，可以删掉。
+- 判红的发现总是写 error annotation（文件:行、规则），不受 `summary-detail` 影响。

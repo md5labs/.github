@@ -734,6 +734,245 @@ class ZizmorRealTest(RepoCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("zizmor 运行出错", out)
 
+    def test_ac1_real_zizmor_full_mode_exempts_only_listed_rule(self):
+        """真跑 zizmor：默认分支上的豁免只放行列出的（规则, 文件），同一文件里别的 high 照样红；都列上才绿。"""
+        self.repo.write(".github/workflows/ci.yml", self.BAD.replace("{comment}", ""))
+        entry = ('[[zizmor]]\nrule = "{rule}"\nfile = ".github/workflows/ci.yml"\n'
+                 'reason = "workflow_run 风格的安全写法，只读 artifact"\n')
+        self.repo.write(".github/security-exemptions.toml", entry.format(rule="dangerous-triggers"))
+        head = self.repo.commit("exempt one rule")
+        self.repo.run("update-ref", "refs/remotes/origin/main", head)
+        env = {"MODE": "full", "BASE": "", "HEAD_SHA": head, "DETAIL": "false", "DEFAULT_BRANCH": "main",
+               "EVENT": "schedule", "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out):
+            rc = sc.cmd_zizmor()
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("title=zizmor template-injection", out.getvalue())
+        self.assertNotIn("title=zizmor dangerous-triggers", out.getvalue())
+        self.repo.write(".github/security-exemptions.toml",
+                        entry.format(rule="dangerous-triggers") + "\n" + entry.format(rule="template-injection"))
+        head = self.repo.commit("exempt both")
+        self.repo.run("update-ref", "refs/remotes/origin/main", head)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {**env, "HEAD_SHA": head}), redirect_stdout(out):
+            self.assertEqual(sc.cmd_zizmor(), 0, out.getvalue())
+
+
+def zz_finding(ident: str, path: str, line: int, sev: str = "High") -> dict:
+    """zizmor --format json 里一条发现的最小形状（字段取自 zizmor 1.33 的真实输出）。"""
+    return {"ident": ident, "desc": f"{ident} 的说明", "determinations": {"severity": sev, "confidence": "High"},
+            "locations": [{"symbolic": {"key": {"Local": {"verbatim_path": "./" + path}}, "kind": "Primary"},
+                           "concrete": {"location": {"start_point": {"row": line - 1, "column": 0}}}}]}
+
+
+class ZizmorExemptionTest(RepoCase):
+    """zizmor 豁免文件、判红的总是写位置。zizmor 用假输出（CI 上不一定装了 zizmor），git 是真的。"""
+    A = ".github/workflows/a.yml"
+    B = ".github/workflows/b.yml"
+    EX = ".github/security-exemptions.toml"
+    REASON = "只读上一个工作流的 artifact，不检出 PR 代码"
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write(self.A, "on: push\n")
+        self.repo.write(self.B, "on: push\n")
+        self.dt_a = zz_finding("dangerous-triggers", self.A, 1)
+        self.ti_a = zz_finding("template-injection", self.A, 7)
+        self.dt_b = zz_finding("dangerous-triggers", self.B, 1)
+
+    def write_exemptions(self, *entries, raw: str | None = None):
+        lines = []
+        for e in entries:
+            lines.append("[[zizmor]]")
+            lines += [f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in e.items()]
+            lines.append("")
+        self.repo.write(self.EX, raw if raw is not None else "\n".join(lines))
+
+    def entry(self, rule, path, reason=None):
+        return {"rule": rule, "file": path, "reason": self.REASON if reason is None else reason}
+
+    def publish_default(self, sha=None):
+        """模拟 actions/checkout 的 fetch-depth: 0：默认分支在 refs/remotes/origin/main。"""
+        self.repo.run("update-ref", "refs/remotes/origin/main", sha or self.repo.run("rev-parse", "HEAD"))
+
+    def run_zizmor(self, findings, *, mode="full", base="", head=None, detail=True, default_branch="main",
+                   event="workflow_dispatch"):
+        summary = self.tmp / "s.md"
+        if summary.exists():
+            summary.unlink()
+        env = {"MODE": mode, "BASE": base, "HEAD_SHA": head or self.repo.run("rev-parse", "HEAD"),
+               "DETAIL": "true" if detail else "false", "DEFAULT_BRANCH": default_branch, "EVENT": event,
+               "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(summary)}
+        fake = subprocess.CompletedProcess(list(sc.ZIZMOR_ARGS), 0, json.dumps(findings), "")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sc, "run_zizmor", return_value=fake), redirect_stdout(out):
+            rc = sc.cmd_zizmor()
+        return rc, out.getvalue(), summary.read_text()
+
+    @staticmethod
+    def errors(out: str) -> list[str]:
+        return [l for l in out.splitlines() if l.startswith("::error")]
+
+    # ---- 1. 默认分支上的豁免文件，只放行列出的条目；缺理由判红；PR 关不掉检查
+
+    def test_ac1_full_mode_exempts_only_listed_rule_and_file(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.repo.commit("exempt")
+        self.publish_default()
+        rc, out, summary = self.run_zizmor([self.dt_a, self.ti_a, self.dt_b])
+        self.assertEqual(rc, 1, out)
+        errs = self.errors(out)
+        self.assertEqual(len(errs), 2, out)
+        self.assertTrue(any("file=.github/workflows/b.yml,line=1,title=zizmor dangerous-triggers" in e for e in errs), out)
+        self.assertTrue(any("file=.github/workflows/a.yml,line=7,title=zizmor template-injection" in e for e in errs), out)
+        self.assertIn("放行 1 条", summary)
+        self.assertIn(self.REASON, summary)
+
+    def test_ac1_full_mode_green_when_every_finding_is_listed(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A), self.entry("dangerous-triggers", "./" + self.B))
+        self.repo.commit("exempt")
+        self.publish_default()
+        rc, out, _ = self.run_zizmor([self.dt_a, self.dt_b])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.errors(out), [])
+
+    def test_ac1_entry_without_reason_is_red_and_does_not_exempt(self):
+        self.write_exemptions({"rule": "dangerous-triggers", "file": self.A},
+                              self.entry("dangerous-triggers", self.B, reason="   "))
+        self.repo.commit("no reasons")
+        self.publish_default()
+        rc, out, summary = self.run_zizmor([self.dt_a])
+        self.assertEqual(rc, 1, out)
+        errs = self.errors(out)
+        self.assertEqual(sum("file=.github/security-exemptions.toml" in e and "缺 reason" in e for e in errs), 2, out)
+        self.assertTrue(any("file=.github/workflows/a.yml,line=1" in e for e in errs), out)
+        self.assertIn("判红", summary)
+
+    def test_ac1_entry_without_reason_is_red_even_with_no_findings(self):
+        self.write_exemptions({"rule": "dangerous-triggers", "file": self.A})
+        self.repo.commit("no reason")
+        self.publish_default()
+        rc, out, _ = self.run_zizmor([])
+        self.assertEqual(rc, 1, out)
+
+    def test_ac1_malformed_or_unknown_keys_are_red(self):
+        for raw in ("[[zizmor]\nrule = 1\n",
+                    '[[zizmor]]\nrule = "dangerous-triggers"\nfile = ".github/workflows/a.yml"\nreason = "x"\nline = 3\n',
+                    '[[gitleaks]]\nrule = "x"\n',
+                    'zizmor = "all"\n'):
+            with self.subTest(raw=raw):
+                self.write_exemptions(raw=raw)
+                self.repo.commit("bad")
+                self.publish_default()
+                rc, out, _ = self.run_zizmor([])
+                self.assertEqual(rc, 1, out)
+                self.assertIn("file=.github/security-exemptions.toml", out)
+
+    def test_ac1_full_mode_reads_default_branch_not_checked_out_commit(self):
+        default = self.repo.commit("default branch: no exemptions")
+        self.publish_default(default)
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.repo.commit("manual run on a branch that adds an exemption")
+        rc, out, _ = self.run_zizmor([self.dt_a])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=.github/workflows/a.yml,line=1", out)
+
+    def test_ac1_full_mode_keeps_default_branch_exemption_when_checkout_differs(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.publish_default(self.repo.commit("default branch has the exemption"))
+        (self.repo.path / self.EX).unlink()
+        self.repo.commit("branch without it")
+        rc, out, _ = self.run_zizmor([self.dt_a])
+        self.assertEqual(rc, 0, out)
+
+    def test_ac1_schedule_without_default_branch_name_uses_checkout(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.repo.commit("exempt")
+        rc, out, _ = self.run_zizmor([self.dt_a], default_branch="", event="schedule")
+        self.assertEqual(rc, 0, out)
+
+    def test_ac1_unknown_default_branch_applies_no_exemptions(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.repo.commit("exempt")
+        rc, out, _ = self.run_zizmor([self.dt_a], default_branch="", event="workflow_dispatch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::warning file=.github/security-exemptions.toml", out)
+
+    def test_ac1_pr_cannot_exempt_itself(self):
+        base = self.repo.commit("base")
+        self.repo.write(self.A, "on: pull_request_target\n")
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        head = self.repo.commit("PR adds a dangerous trigger and exempts it")
+        rc, out, _ = self.run_zizmor([self.dt_a], mode="pr", base=base, head=head)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=.github/workflows/a.yml,line=1,title=zizmor dangerous-triggers", out)
+
+    def test_ac1_pr_uses_base_exemptions_even_if_pr_deletes_them(self):
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        base = self.repo.commit("base with exemption")
+        self.repo.write(self.A, "on: workflow_run\n")
+        (self.repo.path / self.EX).unlink()
+        head = self.repo.commit("PR touches the workflow and drops the exemption")
+        rc, out, _ = self.run_zizmor([self.dt_a], mode="pr", base=base, head=head)
+        self.assertEqual(rc, 0, out)
+
+    def test_ac1_exemption_file_is_a_scanner_config(self):
+        self.assertTrue(sc.is_scanner_config(self.EX))
+        self.assertTrue(sc.is_ai_config(self.EX))
+        self.write_exemptions()
+        base = self.repo.commit("base")
+        self.write_exemptions(self.entry("dangerous-triggers", self.A))
+        self.repo.commit("head")
+        self.assertIn((self.EX, "restored"), sc.pin_configs(base))
+
+    # ---- 2. 判红的发现总是写位置，不受 summary-detail 影响
+
+    def test_ac2_full_mode_without_detail_still_annotates_location(self):
+        self.publish_default(self.repo.commit("no exemptions"))
+        rc, out, summary = self.run_zizmor([self.dt_b], detail=False)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.errors(out), [sc.annotation("error", "dangerous-triggers 的说明（high）", file=self.B, line=1,
+                                                          title="zizmor dangerous-triggers")])
+        self.assertNotIn("b.yml", summary)  # summary 照旧只写数量和类型
+
+    def test_ac2_gitleaks_push_without_detail_annotates_location(self):
+        def fake_run(mode, base, head, report):
+            with open(report, "w") as fh:
+                json.dump([{"File": "conf/app.env", "StartLine": 3, "RuleID": "generic-api-key"}], fh)
+            return None, {}
+        env = {"MODE": "push", "BASE": "b" * 40, "HEAD_SHA": "h" * 40, "DETAIL": "false", "RUNNER_TEMP": str(self.tmp),
+               "GITHUB_STEP_SUMMARY": str(self.tmp / "g.md")}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sc, "run_gitleaks", fake_run), redirect_stdout(out):
+            rc = sc.cmd_gitleaks()
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("::error file=conf/app.env,line=3,title=gitleaks::疑似密钥（generic-api-key）", out.getvalue())
+        self.assertNotIn("conf/app.env", (self.tmp / "g.md").read_text())
+
+    # ---- 3. 不加豁免文件的调用方行为不变
+
+    def test_ac3_without_exemption_file_behaviour_is_unchanged(self):
+        base = self.repo.commit("base")
+        self.publish_default(base)
+        rc, out, summary = self.run_zizmor([self.dt_a, zz_finding("unpinned-uses", self.B, 4, "Medium")])
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("豁免", summary + out)
+        self.assertNotIn("::warning", out)
+        self.assertIn("--no-ignores", sc.ZIZMOR_ARGS)  # 行内 ignore 和 zizmor.yml 照旧不认
+        # PR 上只看改到的文件：没改到的文件里的 high 照旧不红
+        self.repo.write("README.md", "x\n")
+        head = self.repo.commit("unrelated")
+        rc, out, _ = self.run_zizmor([self.dt_a], mode="pr", base=base, head=head)
+        self.assertEqual(rc, 0, out)
+
+    def test_ac3_workflow_passes_default_branch_and_event_to_zizmor(self):
+        text = (ROOT / ".github" / "workflows" / "security.yml").read_text()
+        step = text.split("- name: 审 GitHub Actions 配置", 1)[1].split("- uses:", 1)[0]
+        self.assertIn("DEFAULT_BRANCH: $" "{{ github.event.repository.default_branch }}", step)
+        self.assertIn("EVENT: $" "{{ github.event_name }}", step)
+        self.assertIn('python3 -I "$SECURITY_TOOL" zizmor', step)
+
 
 class SummaryJobTest(unittest.TestCase):
     """security.yml 里汇总 job 的内联脚本：PR 上 gitleaks 只提示、不计入红绿；推送 / 定时照常计入。"""
