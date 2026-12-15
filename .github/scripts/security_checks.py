@@ -11,9 +11,11 @@ cwd 是被检查仓的检出目录。子命令：
                 推送改了仓根 .gitleaks.toml / .gitleaksignore 的按推送前的版本扫，并判红要人工确认
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
   zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红；.github/security-exemptions.toml 里写明理由的
-                （规则, 文件）放行，全量读默认分支上的版本，PR / 推送读 base 的版本
+                （规则, 文件）放行，全量读默认分支上的版本，PR / 推送读 base 的版本；判红的发现私有仓总是写位置，
+                公开仓仍按 DETAIL
+  visibility    判仓库是不是私有（事件里的 repository.private，没有就用 job 令牌查 API），写 step 输出 repo_private
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
-参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、DEFAULT_BRANCH、EVENT、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
+参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、DEFAULT_BRANCH、EVENT、REPO_PRIVATE、EVENT_PRIVATE、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
 """
 
 from __future__ import annotations
@@ -569,10 +571,9 @@ def cmd_gitleaks() -> int:
                 lines.append(f"| {md_code(l.get('File', ''))} | {l.get('StartLine', '')} | {md_code(l.get('RuleID', ''))} |")
             if len(leaks) > 300:
                 lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} |")
+            for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
+                annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
-        # 位置总是写进 annotation（文件:行、规则），不受 summary-detail 影响：不然判红了只能本地复现才知道是哪几行
-        for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
-            annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
         lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(note + lines)
@@ -826,9 +827,45 @@ def load_exemptions(ref: str, cwd=None) -> tuple[list[dict], list[str]]:
     return entries, problems
 
 
+def github_api_json(url: str, token: str) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                                               "User-Agent": "md5labs-security-check"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def repo_private(event_value: str, *, repo: str = "", token: str = "", api: str = "https://api.github.com",
+                 fetch=github_api_json) -> bool | None:
+    """仓库是不是私有。先看事件里的 repository.private（定时事件的 payload 里没有），没有就用 job 令牌查
+    GET /repos/{repo}。查不到返回 None，调用方按公开仓对待（不多写位置）。"""
+    if event_value in ("true", "false"):
+        return event_value == "true"
+    if not repo or not token:
+        return None
+    try:
+        v = fetch(f"{api.rstrip('/')}/repos/{repo}", token).get("private")
+    except Exception as e:  # 网络、权限、限流：都按公开仓对待
+        print(f"查仓库可见性失败（{type(e).__name__}: {e}），按公开仓对待")
+        return None
+    return v if isinstance(v, bool) else None
+
+
+def cmd_visibility() -> int:
+    """写 step 输出 repo_private=true|false，给 zizmor 定判红的发现要不要总是写位置。总是返回 0。"""
+    private = repo_private(os.environ.get("EVENT_PRIVATE", ""), repo=os.environ.get("GITHUB_REPOSITORY", ""),
+                           token=os.environ.get("GH_TOKEN", ""), api=os.environ.get("GITHUB_API_URL") or "https://api.github.com")
+    write_output(repo_private=str(bool(private)).lower())
+    print({True: "私有仓", False: "公开仓", None: "查不到可见性，按公开仓对待"}[private])
+    return 0
+
+
 def cmd_zizmor() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
+    # 判红的发现写不写位置（annotation 的文件:行）：私有仓总是写；公开仓的 annotation 谁都看得到，位置等于告诉外人
+    # 哪个工作流可被利用，所以仍按 summary-detail（false 时全量模式只写规则和数量）。PR 上是这个 PR 自己带进来的，照常写。
+    private = os.environ.get("REPO_PRIVATE") == "true"
+    show_location = detail or mode != "full" or private
     out = reports_dir()
     p = run_zizmor()
     with open(os.path.join(out, "zizmor.json"), "w") as fh:
@@ -873,14 +910,13 @@ def cmd_zizmor() -> int:
              + (f"，按豁免文件放行 {len(exempted)} 条" if entries or ex_problems else "") + "。", ""]
     if blocking and not detail and mode == "full":
         cnt = collections.Counter(r["ident"] for r in blocking)
-        lines += ["变红的（只写数量和类型，位置见 annotation）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
+        lines += [f"变红的（只写数量和类型{'，位置见 annotation' if private else ''}）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
     elif blocking:
         lines += ["| 文件 | 行 | 规则 | 说明 | 把握 |", "|---|---|---|---|---|"]
         for r in blocking:
             lines.append(f"| {md_code(r['path'])} | {r['row']} | {r['ident']} | {r['desc']} | {r['conf']} |")
         lines.append("")
-    # 判红的总是写 annotation（文件:行、规则），不受 summary-detail 影响：不然只能本地复现才知道是哪几行
-    for r in blocking:
+    for r in (blocking if show_location else []):
         annotate("error", f"{r['desc']}（high）", file=r["path"], line=r["row"], title=f"zizmor {r['ident']}")
     for msg in ex_problems:
         annotate("error", msg, file=EXEMPTIONS_PATH, title="zizmor 豁免")
@@ -1492,7 +1528,7 @@ def cmd_deps() -> int:
 
 
 COMMANDS = {"prep": cmd_prep, "pin-configs": cmd_pin_configs, "gitleaks": cmd_gitleaks, "osv": cmd_osv,
-            "zizmor": cmd_zizmor, "deps": cmd_deps}
+            "zizmor": cmd_zizmor, "visibility": cmd_visibility, "deps": cmd_deps}
 
 
 def main(argv: list[str]) -> int:

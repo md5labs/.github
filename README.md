@@ -168,4 +168,6 @@ reason = "只读上一个工作流的 artifact，不检出、不执行 PR 的代
 - `rule`、`file`、`reason` 三项都必填、不能为空，不许有别的键；缺项、写错格式的条目不生效，而且这一条本身判红（error annotation 指向豁免文件）。
 - 读哪一版：全量 / 定时读默认分支上的版本（手动在别的分支上跑也一样）；PR 和推送读 base 的版本，PR 自己加或改的豁免在这个 PR 上不算数，合进默认分支后才生效。
 - 放行了几条、每条命中几处写在 summary 的 zizmor 一节里；命中 0 处的条目说明已经用不上，可以删掉。
-- 判红的发现总是写 error annotation（文件:行、规则），不受 `summary-detail` 影响。
+- 判红的发现在私有仓上总是写 error annotation（文件:行、规则），不受 `summary-detail` 影响；可见性先看事件里的
+  `repository.private`，定时事件没有就用 job 令牌查仓库 API。公开仓（含查不到可见性的）的 annotation 谁都看得到，
+  位置等于告诉外人哪个工作流可被利用，仍按 `summary-detail`：false 时全量模式只在 summary 写规则和数量。
