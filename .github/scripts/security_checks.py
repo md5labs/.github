@@ -10,9 +10,10 @@ cwd 是被检查仓的检出目录。子命令：
                 不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）；
                 推送改了仓根 .gitleaks.toml / .gitleaksignore 的按推送前的版本扫，并判红要人工确认
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
-  zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红
+  zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红；判红的发现私有仓总是写位置，公开仓仍按 DETAIL
+  visibility    判仓库是不是私有（事件里的 repository.private，没有就用 job 令牌查 API），写 step 输出 repo_private
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
-参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
+参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、REPO_PRIVATE、EVENT_PRIVATE、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
 """
 
 from __future__ import annotations
@@ -747,15 +748,58 @@ def zizmor_primary(f: dict) -> tuple[str, int]:
     return "", 0
 
 
+# --collect=all：不按 .gitignore 跳过文件；--strict-collection：语法 / schema 错的文件直接报错（判红），不是警告后跳过；
+# --no-ignores：行内 # zizmor: ignore 由 PR 自己写，不算数（配置文件里的 ignore 规则也一并不认）
+ZIZMOR_ARGS = ("zizmor", "--offline", "--no-exit-codes", "--collect=all", "--strict-collection", "--no-ignores",
+               "--format", "json", ".")
+
+
+def run_zizmor() -> subprocess.CompletedProcess:
+    return subprocess.run(list(ZIZMOR_ARGS), capture_output=True, text=True)
+
+
+def github_api_json(url: str, token: str) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                                               "User-Agent": "md5labs-security-check"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def repo_private(event_value: str, *, repo: str = "", token: str = "", api: str = "https://api.github.com",
+                 fetch=github_api_json) -> bool | None:
+    """仓库是不是私有。先看事件里的 repository.private（只认小写 true / false），没有就用 job 令牌查
+    GET /repos/{repo}，只认返回的布尔值。查不到返回 None，调用方按公开仓对待（不多写位置）。"""
+    if event_value in ("true", "false"):
+        return event_value == "true"
+    if not repo or not token:
+        return None
+    try:
+        v = fetch(f"{api.rstrip('/')}/repos/{repo}", token).get("private")
+    except Exception as e:  # 网络、权限、限流：都按公开仓对待
+        print(f"查仓库可见性失败（{type(e).__name__}: {e}），按公开仓对待")
+        return None
+    return v if isinstance(v, bool) else None
+
+
+def cmd_visibility() -> int:
+    """写 step 输出 repo_private=true|false，给 zizmor 定判红的发现要不要总是写位置。总是返回 0。"""
+    private = repo_private(os.environ.get("EVENT_PRIVATE", ""), repo=os.environ.get("GITHUB_REPOSITORY", ""),
+                           token=os.environ.get("GH_TOKEN", ""), api=os.environ.get("GITHUB_API_URL") or "https://api.github.com")
+    write_output(repo_private=str(bool(private)).lower())
+    print({True: "私有仓", False: "公开仓", None: "查不到可见性，按公开仓对待"}[private])
+    return 0
+
+
 def cmd_zizmor() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
+    # 判红的发现写不写位置（annotation 的文件:行）：私有仓总是写，不然只能本地复现才知道是哪几行；公开仓的 annotation
+    # 谁都看得到，位置等于告诉外人哪个工作流可被利用，所以仍按 summary-detail（false 时全量模式只写规则和数量）。
+    # PR 上是这个 PR 自己带进来的，照常写。
+    private = os.environ.get("REPO_PRIVATE") == "true"
+    show_location = detail or mode != "full" or private
     out = reports_dir()
-    # --collect=all：不按 .gitignore 跳过文件；--strict-collection：语法 / schema 错的文件直接报错（判红），不是警告后跳过；
-    # --no-ignores：行内 # zizmor: ignore 由 PR 自己写，不算数（配置文件里的 ignore 规则也一并不认）
-    p = subprocess.run(["zizmor", "--offline", "--no-exit-codes", "--collect=all", "--strict-collection", "--no-ignores",
-                        "--format", "json", "."],
-                       capture_output=True, text=True)
+    p = run_zizmor()
     with open(os.path.join(out, "zizmor.json"), "w") as fh:
         fh.write(p.stdout)
     with open(os.path.join(out, "zizmor.log"), "w") as fh:
@@ -780,13 +824,14 @@ def cmd_zizmor() -> int:
     lines = ["## zizmor", "", f"范围：{scope}。发现 {len(rows)} 条，变红 {len(blocking)} 条。", ""]
     if blocking and not detail and mode == "full":
         cnt = collections.Counter(r["ident"] for r in blocking)
-        lines += ["变红的（只写数量和类型）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
+        lines += [f"变红的（只写数量和类型{'，位置见 annotation' if private else ''}）：", ""] + [f"- {ident}：{n} 条" for ident, n in cnt.most_common()] + [""]
     elif blocking:
         lines += ["| 文件 | 行 | 规则 | 说明 | 把握 |", "|---|---|---|---|---|"]
         for r in blocking:
             lines.append(f"| {md_code(r['path'])} | {r['row']} | {r['ident']} | {r['desc']} | {r['conf']} |")
-            annotate("error", f"{r['desc']}（high）", file=r["path"], line=r["row"], title=f"zizmor {r['ident']}")
         lines.append("")
+    for r in (blocking if show_location else []):
+        annotate("error", f"{r['desc']}（high）", file=r["path"], line=r["row"], title=f"zizmor {r['ident']}")
     if others:
         cnt = collections.Counter((r["sev"], r["ident"]) for r in others)
         order = ["High", "Medium", "Low", "Informational", "Unknown"]
@@ -1385,7 +1430,7 @@ def cmd_deps() -> int:
 
 
 COMMANDS = {"prep": cmd_prep, "pin-configs": cmd_pin_configs, "gitleaks": cmd_gitleaks, "osv": cmd_osv,
-            "zizmor": cmd_zizmor, "deps": cmd_deps}
+            "zizmor": cmd_zizmor, "visibility": cmd_visibility, "deps": cmd_deps}
 
 
 def main(argv: list[str]) -> int:

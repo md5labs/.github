@@ -24,6 +24,8 @@
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
 #             收集全部输入（不按 .gitignore 跳过）、语法错的文件直接红，行内 # zizmor: ignore 和配置里的 ignore 规则都不算数。
+#             判红的发现：私有仓（事件里的 repository.private，没有就用 job 令牌查 API）总是写 error annotation（文件:行、规则）；
+#             公开仓的 annotation 谁都看得到，仍按 summary-detail（false 时全量只写规则和数量，不写位置；查不到可见性按公开仓对待）。
 #   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时
 #             （npmmirror 等同步 npm 的镜像按包名去 npm 查），registry 查不到、请求重试 3 次仍失败、来源认不出
 #             （git、tarball 地址、私有源、registry 配置指到别处——锁文件写了镜像地址的也算，npm 会按配置换源——、
@@ -56,7 +58,7 @@ on:
       summary-detail:
         description: >-
           false 时，已有问题（不是这个 PR 带进来的）在 summary 里只写数量和类型，不写文件、包名和位置，也不上传带明细的 artifact；
-          按公开仓对待的仓用。这个 PR 自己带进来、导致变红的问题照常写明。
+          按公开仓对待的仓用。这个 PR 自己带进来、导致变红的问题照常写明；私有仓上 zizmor 判红的发现总是写 error annotation（文件:行、规则）。
         type: boolean
         default: true
 
@@ -355,6 +357,14 @@ jobs:
           [ -x "$bin/zizmor" ] || { echo "::error::zizmor 压缩包里没有 zizmor 可执行文件"; exit 1; }
           echo "$bin" >> "$GITHUB_PATH"
 
+      # 只读令牌只给这一步（查仓库可见性），不进跑 zizmor 的那一步
+      - name: 判仓库公私（私有仓判红的发现总是写位置）
+        id: visibility
+        env:
+          EVENT_PRIVATE: ${{ github.event.repository.private }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I "$SECURITY_TOOL" visibility
+
       - name: 审 GitHub Actions 配置
         working-directory: zizmor-src
         env:
@@ -362,6 +372,7 @@ jobs:
           BASE: ${{ needs.prep.outputs.base }}
           HEAD_SHA: ${{ needs.prep.outputs.head }}
           DETAIL: ${{ inputs.summary-detail }}
+          REPO_PRIVATE: ${{ steps.visibility.outputs.repo_private }}
         run: python3 -I "$SECURITY_TOOL" zizmor
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

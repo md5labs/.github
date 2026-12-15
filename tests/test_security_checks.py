@@ -735,6 +735,139 @@ class ZizmorRealTest(RepoCase):
         self.assertIn("zizmor 运行出错", out)
 
 
+def zz_finding(ident: str, path: str, line: int, sev: str = "High") -> dict:
+    """zizmor --format json 里一条发现的最小形状（字段取自 zizmor 1.33 的真实输出）。"""
+    return {"ident": ident, "desc": f"{ident} 的说明", "determinations": {"severity": sev, "confidence": "High"},
+            "locations": [{"symbolic": {"key": {"Local": {"verbatim_path": "./" + path}}, "kind": "Primary"},
+                           "concrete": {"location": {"start_point": {"row": line - 1, "column": 0}}}}]}
+
+
+class ZizmorLocationTest(RepoCase):
+    """zizmor 判红的发现写不写位置：私有仓总是写，公开仓按 summary-detail。zizmor 用假输出（CI 上不一定装了），git 是真的。"""
+    A = ".github/workflows/a.yml"
+    B = ".github/workflows/b.yml"
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write(self.A, "on: push\n")
+        self.repo.write(self.B, "on: push\n")
+        self.base = self.repo.commit("base")
+        self.dt_b = zz_finding("dangerous-triggers", self.B, 1)
+
+    def run_zizmor(self, findings, *, mode="full", base="", head=None, detail=True, private=None):
+        summary = self.tmp / "s.md"
+        if summary.exists():
+            summary.unlink()
+        env = {"MODE": mode, "BASE": base, "HEAD_SHA": head or self.repo.run("rev-parse", "HEAD"),
+               "DETAIL": "true" if detail else "false", "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(summary)}
+        fake = subprocess.CompletedProcess(list(sc.ZIZMOR_ARGS), 0, json.dumps(findings), "")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sc, "run_zizmor", return_value=fake), redirect_stdout(out):
+            os.environ.pop("REPO_PRIVATE", None)
+            if private is not None:
+                os.environ["REPO_PRIVATE"] = private
+            rc = sc.cmd_zizmor()
+        return rc, out.getvalue(), summary.read_text()
+
+    @staticmethod
+    def errors(out: str) -> list[str]:
+        return [l for l in out.splitlines() if l.startswith("::error")]
+
+    # ---- 1. 私有仓判红的发现总是写位置；公开仓（含查不到可见性的）仍按 summary-detail
+
+    def test_ac1_private_repo_full_mode_without_detail_annotates_location(self):
+        rc, out, summary = self.run_zizmor([self.dt_b], detail=False, private="true")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self.errors(out), [sc.annotation("error", "dangerous-triggers 的说明（high）", file=self.B, line=1,
+                                                          title="zizmor dangerous-triggers")])
+        self.assertNotIn("b.yml", summary)  # summary 照旧只写数量和类型
+        self.assertIn("位置见 annotation", summary)
+
+    def test_ac1_public_repo_full_mode_without_detail_writes_no_location(self):
+        for private in ("false", "", None):  # 公开仓、查不到可见性、没传（按公开仓对待）
+            with self.subTest(private=private):
+                rc, out, summary = self.run_zizmor([self.dt_b], detail=False, private=private)
+                self.assertEqual(rc, 1, out)
+                self.assertNotIn("b.yml", out + summary)
+                self.assertNotIn("line=", out)
+                self.assertIn("- dangerous-triggers：1 条", summary)
+                self.assertNotIn("位置见 annotation", summary)
+
+    def test_ac1_gitleaks_without_detail_writes_no_location_public_or_private(self):
+        def fake_run(mode, base, head, report):
+            with open(report, "w") as fh:
+                json.dump([{"File": "conf/app.env", "StartLine": 3, "RuleID": "generic-api-key"}], fh)
+            return None, {}
+        for private in ("true", "false"):
+            with self.subTest(private=private):
+                env = {"MODE": "push", "BASE": "b" * 40, "HEAD_SHA": "h" * 40, "DETAIL": "false", "REPO_PRIVATE": private,
+                       "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(self.tmp / "g.md")}
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, env), mock.patch.object(sc, "run_gitleaks", fake_run), redirect_stdout(out):
+                    rc = sc.cmd_gitleaks()
+                self.assertEqual(rc, 1, out.getvalue())
+                self.assertNotIn("conf/app.env", out.getvalue() + (self.tmp / "g.md").read_text())
+
+    def test_ac1_visibility_from_event_then_api(self):
+        def boom(url, token):
+            raise AssertionError("事件里有值时不该查 API")
+        self.assertIs(sc.repo_private("true", repo="o/r", token="t", fetch=boom), True)
+        self.assertIs(sc.repo_private("false", repo="o/r", token="t", fetch=boom), False)
+        seen = []
+
+        def api(url, token):
+            seen.append((url, token))
+            return {"private": True}
+        self.assertIs(sc.repo_private("", repo="o/r", token="t", api="https://api.example/", fetch=api), True)
+        self.assertEqual(seen, [("https://api.example/repos/o/r", "t")])
+        self.assertIs(sc.repo_private("", repo="o/r", token="t", fetch=lambda u, t: {"private": False}), False)
+        env = {"EVENT_PRIVATE": "true", "GITHUB_OUTPUT": str(self.tmp / "o")}
+        with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.cmd_visibility(), 0)
+        self.assertEqual((self.tmp / "o").read_text(), "repo_private=true\n")
+
+    def test_ac1_visibility_unknown_is_treated_as_public(self):
+        def fail(url, token):
+            raise urllib.error.URLError("down")
+        with redirect_stdout(io.StringIO()):
+            self.assertIsNone(sc.repo_private("", repo="o/r", token="t", fetch=fail))
+        self.assertIsNone(sc.repo_private("", repo="o/r", token="", fetch=lambda u, t: {"private": True}))
+        self.assertIsNone(sc.repo_private("", repo="o/r", token="t", fetch=lambda u, t: {"private": "yes"}))
+        self.assertIsNone(sc.repo_private("True", repo="", token=""))
+        env = {"EVENT_PRIVATE": "", "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "", "GITHUB_OUTPUT": str(self.tmp / "o")}
+        with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.cmd_visibility(), 0)
+        self.assertEqual((self.tmp / "o").read_text(), "repo_private=false\n")
+
+    # ---- 2. 不改配置的调用方行为不变
+
+    def test_ac2_public_repo_location_rules_unchanged(self):
+        # summary-detail 为 true（默认）：全量照旧写位置
+        rc, out, _ = self.run_zizmor([self.dt_b], detail=True, private="false")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("file=.github/workflows/b.yml,line=1,title=zizmor dangerous-triggers", out)
+        # PR 上是这个 PR 带进来的，summary-detail 为 false 也照旧写位置；没改到的文件里的 high 照旧不红
+        self.repo.write(self.B, "on: pull_request_target\n")
+        head = self.repo.commit("PR")
+        rc, out, _ = self.run_zizmor([self.dt_b, zz_finding("dangerous-triggers", self.A, 1)], mode="pr", base=self.base,
+                                     head=head, detail=False, private="false")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.errors(out)), 1, out)
+        self.assertIn("file=.github/workflows/b.yml,line=1", out)
+        self.assertIn("--no-ignores", sc.ZIZMOR_ARGS)  # 行内 ignore 和 zizmor.yml 照旧不认
+
+    def test_ac2_workflow_passes_visibility_to_zizmor(self):
+        text = (ROOT / ".github" / "workflows" / "security.yml").read_text()
+        step = text.split("- name: 审 GitHub Actions 配置", 1)[1].split("- uses:", 1)[0]
+        self.assertIn("REPO_PRIVATE: $" "{{ steps.visibility.outputs.repo_private }}", step)
+        self.assertNotIn("GH_TOKEN", step)  # 令牌不进跑 zizmor 的那一步
+        self.assertIn('python3 -I "$SECURITY_TOOL" zizmor', step)
+        vis = text.split("id: visibility", 1)[1].split("- name:", 1)[0]
+        self.assertIn("EVENT_PRIVATE: $" "{{ github.event.repository.private }}", vis)
+        self.assertIn("GH_TOKEN: $" "{{ github.token }}", vis)
+        self.assertIn('python3 -I "$SECURITY_TOOL" visibility', vis)
+
+
 class SummaryJobTest(unittest.TestCase):
     """security.yml 里汇总 job 的内联脚本：PR 上 gitleaks 只提示、不计入红绿；推送 / 定时照常计入。"""
 
