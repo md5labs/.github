@@ -4,7 +4,7 @@
 # 各 job 按本工作流自己的提交（job.workflow_sha）取这份脚本，不读被检查仓里的同名文件。五项检查加一个汇总：
 #   prep      算这次要看的改动范围（PR：merge-base..head；推送：before..after；定时 / 手动：全量）；
 #             改动碰了 AI 配置或钩子（.claude/、.mcp.json、AGENTS.md、CLAUDE.md、.agents/、.githooks/、任何 hooks 目录）
-#             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml、security-exemptions.toml）、registry 配置（.npmrc、.yarnrc、
+#             或扫描器配置（.gitleaks.toml、.gitleaksignore、osv-scanner.toml、zizmor.yml）、registry 配置（.npmrc、.yarnrc、
 #             .yarnrc.yml、pnpm-workspace.yaml、pip.conf、uv.toml）时，在 summary 顶部和 annotation 里标出来，只提醒、不红。
 #   PR 上 gitleaks / osv-scanner / zizmor 用的扫描器配置一律换回 base 分支的版本（base 没有就删掉 head 的），PR 改不了检查规则。
 #   gitleaks  PR 上扫「净改动」：git diff --text merge-base..head 的新增行（喂给 gitleaks stdin），再加上新增 / 改动的文件
@@ -24,11 +24,8 @@
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
 #             收集全部输入（不按 .gitignore 跳过）、语法错的文件直接红，行内 # zizmor: ignore 和配置里的 ignore 规则都不算数。
-#             要放行的写进 .github/security-exemptions.toml（每条：规则 + 文件 + 必填理由，格式见 README）：全量 / 定时读
-#             默认分支上的版本，PR / 推送读 base 的版本（PR 自己加的豁免这次不算数）；只放行列出的（规则, 文件），
-#             缺理由、格式错的条目本身判红。判红的发现：私有仓（事件里的 repository.private，定时事件没有就用 job 令牌查 API）
-#             总是写 error annotation（文件:行、规则）；公开仓的 annotation 谁都看得到，仍按 summary-detail（false 时全量
-#             只写规则和数量，不写位置；查不到可见性按公开仓对待）。
+#             判红的发现：私有仓（事件里的 repository.private，没有就用 job 令牌查 API）总是写 error annotation（文件:行、规则）；
+#             公开仓的 annotation 谁都看得到，仍按 summary-detail（false 时全量只写规则和数量，不写位置；查不到可见性按公开仓对待）。
 #   deps      新依赖闸（PR 和推送上、锁文件有变动时）：锁文件里新出现的包名，npm / PyPI 上的首次发布要满 24 小时
 #             （npmmirror 等同步 npm 的镜像按包名去 npm 查），registry 查不到、请求重试 3 次仍失败、来源认不出
 #             （git、tarball 地址、私有源、registry 配置指到别处——锁文件写了镜像地址的也算，npm 会按配置换源——、
@@ -375,9 +372,6 @@ jobs:
           BASE: ${{ needs.prep.outputs.base }}
           HEAD_SHA: ${{ needs.prep.outputs.head }}
           DETAIL: ${{ inputs.summary-detail }}
-          # 全量模式从默认分支读豁免文件；定时事件取不到默认分支名时脚本用检出的提交（定时只跑在默认分支上）
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          EVENT: ${{ github.event_name }}
           REPO_PRIVATE: ${{ steps.visibility.outputs.repo_private }}
         run: python3 -I "$SECURITY_TOOL" zizmor
 
