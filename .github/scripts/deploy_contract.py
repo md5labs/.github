@@ -66,6 +66,7 @@ MAX_DEADLINE_HITS = 3
 OTHER_LOCK = {"holder": "deploy-contract-test", "since": "2026-01-02T03:04:05Z"}
 RECORD_AT = "2026-01-01T02:03:04Z"
 LOCK_FREE = {"held": False, "holder": None, "since": None}
+LOCK_NOT_READ = {"held": None, "holder": None, "since": None}
 ABSENT = object()
 
 GIT_ENV = {
@@ -196,7 +197,8 @@ def _checks_problems(checks) -> list:
             out += problems
             continue
         if not (isinstance(item["name"], str) and CHECK_NAME_RE.fullmatch(item["name"])):
-            out.append(f"checks[{i}].name 应为小写字母、数字、下划线组成的名字，实际 {item['name']!r}")
+            out.append(f"checks[{i}].name 应以小写字母开头，后面只用小写字母、数字、下划线（如 http_5xx_rate），"
+                       f"实际 {item['name']!r}")
         elif item["name"] in seen:
             out.append(f"checks 里 {item['name']} 出现了两次")
         else:
@@ -343,6 +345,13 @@ def op_problems(obj: dict, exit_code: int) -> list:
     if op in ("plan", "deploy") and touched is False and live is not None and live == target:
         if by_name.get("descendant") is True:
             rules.append(("descendant", "目标就是线上这一版（live_sha 等于 target_sha），不是严格后代，descendant 却是 true"))
+    if op == "plan":
+        # plan 只读一次：线上版本没读到，后代和迁移就没法判；锁没读到，锁这一项也没法判。写了 true 或 false 都是没有根据的结论
+        guessed = [name for name in ("descendant", "migrations") if live is None and by_name.get(name) is not None]
+        guessed += ["lock"] if held is None and by_name.get("lock") is not None else []
+        if guessed:
+            rules.append(("unknown-on-fault", f"plan 没读到线上版本或锁，checks 里 {' '.join(guessed)} 却有结论"
+                          "（应为 null）：没读到的东西不能判通过，也不能判不通过"))
     if ok is True and op in ("deploy", "verify") and live != target:
         out.append(f"{op} 成功时 live_sha 应等于 target_sha")
     if op == "deploy":
@@ -691,19 +700,26 @@ class Checker:
             self._fail(rule, call.scenario, f"checks 里 {name} 应为 {_js(want)}，实际 {shown}")
 
     def _unknown_cases(self, group: str, args: list) -> None:
-        """读不到、超时、认不出：必须报未知（退出 30），没读成的字段是 null，不能当成正常值往下走。
-        一样没读成不影响别的：另一样读成了的，照常报出来（规则 partial-read）。"""
+        """读不到、超时、认不出：必须报未知（退出 30），没读成的字段是 null，不能当成正常值往下走，也不能拿别处的值顶上。
+        一样没读成不影响别的：另一样读成了的，照常报出来（规则 partial-read）。
+        plan 没读到线上版本或锁时，相应的检查项只能是 null，这一条由 op_problems 每次调用都核。"""
         rule, partial = "unknown-on-fault", "partial-read"
+        held = {"held": True, **OTHER_LOCK}
+        record = {"sha": self.fx.A, "result": "deployed", "at": RECORD_AT}
+        # 生产上有锁、有记录，但每次访问都失败：一样都没读到，一样都不能报出来
         for fault, label in (("read_fail", "碰生产就失败"), ("timeout", "碰生产就挂住")):
-            call = self._call(f"{group}：注入 {fault}（{label}）", args, fault=fault)
+            call = self._call(f"{group}：注入 {fault}（{label}）", args, lock=OTHER_LOCK, record=record, fault=fault)
             if self._exit(call, EXIT_UNKNOWN, rule, "读不到可信的值，结果未知"):
                 self._field(call, rule, None, "live_sha")
-                self._field(call, rule, None, "lock", "held")
+                self._field(call, rule, LOCK_NOT_READ, "lock")
+                self._field(call, rule, None, "record")
         garbage = (
             ("live_sha 文件不存在", ABSENT),
             ("live_sha 是空的", b""),
             ("live_sha 写着 unknown", b"unknown\n"),
             ("live_sha 是 7 位短 sha", self.fx.L[:7].encode() + b"\n"),
+            ("live_sha 是大写的 sha", self.fx.L.upper().encode() + b"\n"),
+            ("live_sha 里有两行、两个 sha", f"{self.fx.L}\n{self.fx.D}\n".encode()),
             ("live_sha 是 HTML 报错页", b"<html><body>502 Bad Gateway</body></html>\n"),
             ("live_sha 不是 UTF-8", b"\xff\xfe\x00\x01\n"),
         )
@@ -711,15 +727,26 @@ class Checker:
             call = self._call(f"{group}：{label}", args, live=raw)
             if self._exit(call, EXIT_UNKNOWN, rule, "线上版本读不出，结果未知"):
                 self._field(call, rule, None, "live_sha")
-                self._field(call, partial, False, "lock", "held")
+                self._field(call, partial, LOCK_FREE, "lock")
+                self._field(call, rule, None, "record")
         call = self._call(f"{group}：live_sha 读不出，锁被别人占着", args, live=b"unknown\n", lock=OTHER_LOCK)
         if self._exit(call, EXIT_UNKNOWN, rule, "线上版本读不出，结果未知"):
             self._field(call, rule, None, "live_sha")
-            self._field(call, partial, {"held": True, **OTHER_LOCK}, "lock")
-        call = self._call(f"{group}：lock 文件是乱码", args, lock=b"\x00\xff not json\n")
-        if self._exit(call, EXIT_UNKNOWN, rule, "锁读不出，结果未知"):
-            self._field(call, rule, None, "lock", "held")
-            self._field(call, partial, self.fx.L, "live_sha")
+            self._field(call, partial, held, "lock")
+        since = OTHER_LOCK["since"]
+        junk = (
+            ("lock 文件是乱码", b"\x00\xff not json\n"),
+            ("lock 是空的", b""),
+            ("lock 里 holder 出现了两次", f'{{"holder":"someone-else","holder":"{OTHER_LOCK["holder"]}","since":"{since}"}}\n'.encode()),
+            ("lock 多了一个不认识的字段", {**OTHER_LOCK, "pid": 1}),
+            ("lock 没写 since", {"holder": OTHER_LOCK["holder"]}),
+            ("lock 的 since 是日历上没有的 2 月 31 日", {**OTHER_LOCK, "since": "2026-02-31T12:00:00Z"}),
+        )
+        for label, raw in junk:
+            call = self._call(f"{group}：{label}", args, lock=raw)
+            if self._exit(call, EXIT_UNKNOWN, rule, "锁读不出，结果未知"):
+                self._field(call, rule, LOCK_NOT_READ, "lock")
+                self._field(call, partial, self.fx.L, "live_sha")
 
     def _refusals(self) -> tuple:
         """(场景, 线上版本, 目标, ((规则, 该为 false 的检查项), ...))。第一条规则也管退出码。"""
@@ -777,11 +804,13 @@ class Checker:
         if self._exit(call, EXIT_OK, "status", "锁被占不影响读状态"):
             self._field(call, "status", fx.L, "live_sha")
             self._field(call, "status", held, "lock")
+            self._field(call, "status", None, "record")
         for result in RECORD_RESULTS:
             record = {**good, "result": result}
             call = self._call(f"status：最近一条部署记录是 {result}", ["status"], record=record)
             if self._exit(call, EXIT_OK, "status", "记录读得到，写着什么结果都不影响读状态"):
                 self._field(call, "status", fx.L, "live_sha")
+                self._field(call, "status", LOCK_FREE, "lock")
                 self._field(call, "status", record, "record")
         self._unknown_cases("status", ["status"])
         # 只是最近一条部署记录认不出：整体未知，但读成了的线上版本和持锁人照常报
@@ -791,6 +820,8 @@ class Checker:
             ("是空的", b""),
             ("缺 at", {"sha": fx.A, "result": "deployed"}),
             ("的 result 不认识", {**good, "result": "rolled-back"}),
+            ("里 result 出现了两次", f'{{"sha":"{fx.A}","result":"failed","result":"deployed","at":"{RECORD_AT}"}}\n'.encode()),
+            ("多了一个不认识的字段", {**good, "other": True}),
             ("的 sha 是短 sha", {**good, "sha": fx.A[:7]}),
             ("的时间是日历上没有的 2 月 31 日", {**good, "at": "2026-02-31T12:00:00Z"}),
             ("不是 UTF-8", b"\xff\xfe\x00\x01\n"),

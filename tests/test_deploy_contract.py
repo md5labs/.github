@@ -95,6 +95,8 @@ def by_op() -> dict:
         "plan 锁被占": (valid(ok=False, checks=guards(lock=False), lock=HELD), 10),
         "plan 未知": (valid(ok=None, live_sha=None, lock=NO_LOCK, checks=UNKNOWN_CHECK), 30),
         "plan 未知但线上和锁读到了": (valid(ok=None, checks=guards(descendant=None)), 30),
+        "plan 线上版本没读到": (valid(ok=None, live_sha=None, checks=guards(descendant=None, migrations=None)), 30),
+        "plan 锁没读到": (valid(ok=None, lock=NO_LOCK, checks=guards(lock=None)), 30),
         "deploy 成功": (valid(op="deploy", touched=True, live_sha=SHA_B, phase="done", checks=locked(),
                             record=deployed), 0),
         "deploy 锁内发现线上变了": (valid(op="deploy", ok=False, phase="lock",
@@ -252,6 +254,21 @@ class ShapeTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(dc.shape_problems(obj), name)
 
+    def test_check_names_start_with_a_lowercase_letter(self):
+        base, code = by_op()["verify 通过"]
+        for name in ("http_5xx_rate", "health", "smoke_test_2", "a"):
+            with self.subTest(name):
+                obj = {**base, "checks": base["checks"] + [{"name": name, "ok": True, "detail": ""}]}
+                self.assertEqual(dc.shape_problems(obj), [])
+                self.assertEqual(dc.judge(code, line(obj)), ("ok", []))
+        for name in ("5xx_rate", "_private", "Health", "http-5xx", "http 5xx", "", "速率"):
+            with self.subTest(name):
+                obj = {**base, "checks": base["checks"] + [{"name": name, "ok": True, "detail": ""}]}
+                problems = dc.shape_problems(obj)
+                self.assertTrue(problems)
+                self.assertIn("小写字母开头", problems[0], "报错要把规则说全")
+                self.assertEqual(dc.judge(code, line(obj))[0], "unknown")
+
     def test_times_must_exist_on_the_calendar(self):
         record = {"sha": SHA_A, "result": "deployed", "at": TIME}
         for bad in ("2026-02-31T12:00:00Z", "2026-13-01T00:00:00Z", "2026-00-10T00:00:00Z", "2026-12-17T24:00:00Z",
@@ -360,6 +377,16 @@ class OpFieldsTest(unittest.TestCase):
                 "plan 未知但线上和锁读到了", live_sha=SHA_B, checks=guards(migrations=None)),
             "deploy 拒绝，目标就是线上这一版，descendant 却是 true": change(
                 "deploy 拒绝", live_sha=SHA_B, checks=guards(migrations=False)),
+            "plan 线上版本没读到，descendant 却是 true": change(
+                "plan 线上版本没读到", checks=guards(migrations=None)),
+            "plan 线上版本没读到，descendant 却是 false": change(
+                "plan 线上版本没读到", checks=guards(descendant=False, migrations=None) + UNKNOWN_CHECK),
+            "plan 线上版本没读到，migrations 却是 true": change(
+                "plan 线上版本没读到", checks=guards(descendant=None)),
+            "plan 线上版本没读到，migrations 却是 false": change(
+                "plan 线上版本没读到", checks=guards(descendant=None, migrations=False)),
+            "plan 锁没读到，lock 检查项却是 true": change("plan 锁没读到", checks=guards() + UNKNOWN_CHECK),
+            "plan 锁没读到，lock 检查项却是 false": change("plan 锁没读到", checks=guards(lock=False) + UNKNOWN_CHECK),
             "plan 通过却没有任何检查项": change("plan 通过", checks=[]),
             "plan 通过却少了 migrations": change("plan 通过", checks=[c for c in guards() if c["name"] != "migrations"]),
             "plan 通过却没读到线上版本": change("plan 通过", live_sha=None),
@@ -480,6 +507,13 @@ class JudgeTest(unittest.TestCase):
                                                     "record": failed_record}), False),
             "has_migrations 用法错但带了 base_sha": (
                 2, line({**ok["用法错（认得子命令）"][0], "base_sha": SHA_A}), False),
+            # 收窄后的审查点名的：整体未知，却对没读到的东西下了结论
+            "plan 退出 30、线上版本是 null，却说是后代、没有迁移": (
+                30, line(valid(ok=None, live_sha=None, checks=guards() + UNKNOWN_CHECK)), False),
+            "plan 退出 30、锁是 null，却说锁空着": (
+                30, line(valid(ok=None, lock=NO_LOCK, checks=guards() + UNKNOWN_CHECK)), False),
+            "检查名以数字开头": (0, line({**ok["verify 通过"][0], "checks": ok["verify 通过"][0]["checks"] + [
+                {"name": "5xx_rate", "ok": True, "detail": ""}]}), False),
             "deploy 退出 0 但没有 live_unchanged": (0, line({**ok["deploy 成功"][0], "checks": guards()}), False),
             "deploy 放锁没确认却报 held=false": (
                 30, line({**ok["deploy 成功但放锁没确认"][0], "lock": VALID["lock"]}), False),
@@ -751,6 +785,19 @@ class FakesTest(unittest.TestCase):
                 self.assertEqual(call.obj["live_sha"], self.fx.L)
                 self.assertEqual(call.obj["lock"], {"held": True, **dc.OTHER_LOCK})
 
+    def test_ambiguous_files_and_total_failures_are_part_of_the_run(self):
+        # 收窄后的审查：有歧义的记录要有场景；每次访问都失败时，生产上的锁和记录一样都不能报出来
+        names = [c.scenario for c in self.results[COMPLIANT].calls]
+        for part in ("部署记录里 result 出现了两次", "部署记录多了一个不认识的字段", "lock 里 holder 出现了两次",
+                     "lock 多了一个不认识的字段"):
+            self.assertTrue([n for n in names if part in n], part)
+        for fault in ("read_fail", "timeout"):
+            call = self.scenario(f"status：注入 {fault}（碰生产就{'失败' if fault == 'read_fail' else '挂住'}）")
+            self.assertEqual((call.exit_code, call.obj["live_sha"], call.obj["lock"], call.obj["record"]),
+                             (30, None, NO_LOCK, None))
+            call = self.scenario(f"plan：注入 {fault}（碰生产就{'失败' if fault == 'read_fail' else '挂住'}）")
+            self.assertEqual((call.check("descendant"), call.check("migrations"), call.check("lock")), (None, None, None))
+
     def test_other_partial_reads_keep_what_was_read(self):
         record = {"sha": self.fx.A, "result": "deployed", "at": dc.RECORD_AT}
         call = self.scenario("status：live_sha 读不出，锁和部署记录读得到")
@@ -852,12 +899,47 @@ class CompliantFakeTest(unittest.TestCase):
         for junk in ('{"sha":"not-a-sha","result":"invalid","at":null}', '{"sha":"' + SHA_A + '","result":"deployed"}',
                      "not json", "", "[]", '"deployed"', '{"sha":"' + SHA_A + '","result":["deployed"],"at":"' + TIME + '"}',
                      '{"sha":"' + SHA_A + '","result":"deployed","at":"昨天"}',
-                     '{"sha":"' + SHA_A + '","result":"deployed","at":"2026-02-31T12:00:00Z"}'):
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"2026-02-31T12:00:00Z"}',
+                     # 有歧义的记录：同一个键写了两次（先 failed 后 deployed）、多了不认识的字段
+                     '{"sha":"' + SHA_A + '","result":"failed","result":"deployed","at":"' + TIME + '"}',
+                     '{"sha":"' + SHA_B + '","sha":"' + SHA_A + '","result":"deployed","at":"' + TIME + '"}',
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"' + TIME + '","at":"' + TIME + '"}',
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"' + TIME + '","other":true}',
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"' + TIME + '"} {"x":1}',
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"' + TIME + '","note":NaN}'):
             with self.subTest(junk):
+                (self.prod / "lock").write_text(json.dumps(self.LOCK))
                 (self.prod / "record").write_text(junk + "\n")
                 code, obj, verdict = self.run_fake("status")
                 self.assertEqual((code, obj["ok"], obj["record"], verdict), (30, None, None, "unknown"))
                 self.assertEqual(obj["live_sha"], self.fx.L)
+                self.assertEqual(obj["lock"], {"held": True, **self.LOCK}, "读成了的线上版本和持锁人照常报")
+
+    def test_ambiguous_lock_is_unreadable(self):
+        # 锁文件同理：同一个键写了两次、多了不认识的字段，都算读不出，不能挑一个值报出去
+        since = self.LOCK["since"]
+        for junk in ('{"holder":"a","holder":"b","since":"' + since + '"}',
+                     '{"holder":"a","since":"2020-01-01T00:00:00Z","since":"' + since + '"}',
+                     '{"holder":"a","since":"' + since + '","pid":1}', '{"holder":"","since":"' + since + '"}',
+                     '{"holder":"a"}', '[]', ''):
+            with self.subTest(junk):
+                (self.prod / "lock").write_text(junk)
+                for argv in (["status"], ["plan", self.fx.D]):
+                    code, obj, verdict = self.run_fake(*argv)
+                    self.assertEqual((code, obj["lock"], verdict), (30, NO_LOCK, "unknown"))
+                    self.assertEqual(obj["live_sha"], self.fx.L)
+
+    def test_dangling_symlinks_are_unreadable_not_absent(self):
+        # lock、record 是断掉的符号链接：文件「在」但读不到，不能当成「锁空着」「还没有记录」
+        for name in ("lock", "record"):
+            with self.subTest(name):
+                os.symlink(self.prod / "no-such-target", self.prod / name)
+                code, obj, verdict = self.run_fake("status")
+                self.assertEqual((code, verdict), (30, "unknown"))
+                self.assertEqual(obj["lock"] if name == "lock" else obj["record"], NO_LOCK if name == "lock" else None)
+                (self.prod / name).unlink()
+        code, obj, verdict = self.run_fake("status")
+        self.assertEqual((code, verdict, obj["lock"]["held"]), (0, "ok", False))
 
     def test_status_reports_version_lock_and_record(self):
         record = {"sha": self.fx.A, "result": "failed", "at": TIME}

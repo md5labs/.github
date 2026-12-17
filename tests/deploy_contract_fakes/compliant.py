@@ -41,6 +41,19 @@ class UsageError(Exception):
     pass
 
 
+def no_duplicate_keys(pairs: list) -> dict:
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"键 {key} 出现了两次")
+        out[key] = value
+    return out
+
+
+def no_constants(name: str):
+    raise ValueError(f"{name} 不是合法的 JSON 值")
+
+
 def check(name: str, ok, detail: str = "") -> dict:
     return {"name": name, "ok": ok, "detail": detail}
 
@@ -94,51 +107,59 @@ class FakeDeploy:
             except subprocess.TimeoutExpired:
                 raise ProdError(f"读生产 {self.read_timeout:g} 秒没回，放弃") from None
 
-    def read_live(self) -> str:
+    def read_file(self, name: str) -> str | None:
+        """假生产里的一个文件。不存在返回 None；在但读不了（是目录、断掉的符号链接、不是 UTF-8）算读不出。"""
         self.transport()
+        path = self.prod / name
         try:
-            text = (self.prod / "live_sha").read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError) as e:
-            raise ProdError(f"读不到 live_sha：{type(e).__name__}") from None
-        if not SHA_RE.fullmatch(text):
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise ProdError(f"读不到 {name}：{type(e).__name__}") from None
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as e:
+            raise ProdError(f"读不到 {name}：{type(e).__name__}") from None
+
+    def parse_object(self, name: str, raw: str, keys: tuple) -> dict:
+        """格式固定的 JSON 对象：键正好是 keys 这几个，不重复、不多不少。有歧义就算认不出，不挑一个值往下用。"""
+        try:
+            data = json.loads(raw, object_pairs_hook=no_duplicate_keys, parse_constant=no_constants)
+        except (ValueError, RecursionError):
+            raise ProdError(f"{name} 的内容认不出") from None
+        if not isinstance(data, dict) or set(data) != set(keys):
+            raise ProdError(f"{name} 的内容认不出：键应该正好是 {' '.join(keys)}")
+        return data
+
+    def read_live(self) -> str:
+        text = self.read_file("live_sha")
+        if text is None:
+            raise ProdError("读不到 live_sha：文件不存在")
+        if not SHA_RE.fullmatch(text.strip()):
             raise ProdError("live_sha 的内容不是 40 位 sha")
-        return text
+        return text.strip()
 
     def read_lock(self) -> dict:
-        self.transport()
-        try:
-            raw = (self.prod / "lock").read_text(encoding="utf-8")
-        except FileNotFoundError:
+        raw = self.read_file("lock")
+        if raw is None:
             return dict(LOCK_FREE)
-        except (OSError, UnicodeDecodeError) as e:
-            raise ProdError(f"读不到 lock：{type(e).__name__}") from None
-        try:
-            data = json.loads(raw)
-            holder, since = data["holder"], data["since"]
-        except (ValueError, KeyError, TypeError):
-            raise ProdError("lock 的内容认不出") from None
+        data = self.parse_object("lock", raw, ("holder", "since"))
+        holder, since = data["holder"], data["since"]
         if not (isinstance(holder, str) and holder and is_time(since)):
             raise ProdError("lock 的内容认不出")
         return {"held": True, "holder": holder, "since": since}
 
     def read_record(self) -> dict | None:
         """最近一条部署记录：record 文件，一行 JSON；文件不存在就是还没有记录。"""
-        self.transport()
-        try:
-            raw = (self.prod / "record").read_text(encoding="utf-8")
-        except FileNotFoundError:
+        raw = self.read_file("record")
+        if raw is None:
             return None
-        except (OSError, UnicodeDecodeError) as e:
-            raise ProdError(f"读不到 record：{type(e).__name__}") from None
-        try:
-            data = json.loads(raw)
-            record = {"sha": data["sha"], "result": data["result"], "at": data["at"]}
-        except (ValueError, KeyError, TypeError):
-            raise ProdError("record 的内容认不出") from None
+        record = self.parse_object("record", raw, ("sha", "result", "at"))
         if not (isinstance(record["sha"], str) and SHA_RE.fullmatch(record["sha"])
                 and isinstance(record["result"], str) and record["result"] in RECORD_RESULTS and is_time(record["at"])):
             raise ProdError("record 的内容认不出")
-        return record
+        return {"sha": record["sha"], "result": record["result"], "at": record["at"]}
 
     # ---------------------------------------------------------------- git
 
