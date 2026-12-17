@@ -7,15 +7,20 @@
 
 run 会真的调被测命令的 deploy，所以有三层防护，前一层不成立就不往下走：
   1. 只在 GitHub 托管机上跑（用完即弃、没有生产凭据）。不是托管机就拒跑，一条命令都不发。
-  2. 先握手：什么生产入口都不给时 status 必须拒绝运行（主机和凭据没有写死）；再让 status 读回假生产里一次性的随机 sha
-     和随机的锁持有人（它读的确实是假生产）。deploy 另有一次握手：锁被随机持有人占着时必须拒绝并报出这个持有人。
-     握手不过就停，后面的命令一条都不发。契约里没有 rollback，这里也不调它。
+  2. 先握手，握手不过就停，后面的命令一条都不发：
+     - status：什么生产入口都不给时必须拒绝运行（主机和凭据没有写死）；再读回假生产里一次性的随机 sha 和随机的锁持有人
+       （它读的确实是假生产）。
+     - deploy：先发一条部署不了的探测（目标是线上版本的祖先，锁还被随机持有人占着），它必须拒绝并报出假生产的线上版本
+       和这个持有人；然后第一次真部署必须报成功、并且假生产的 live_sha 真的换成了目标。
+     夹具仓每次运行随机造：所有 sha、默认分支名都只存在于这一次的夹具仓里，任何真实仓库里都没有。
+     契约里没有 rollback，这里也不调它。
   3. 跑被测命令时 HOME 换成空的临时目录，环境变量只留 PATH、语言、TMPDIR 和下面四个。
 
 被测命令通过环境变量拿到假生产和夹具仓（接口见 docs/deploy-v1.md「契约测试」一节）：
   DEPLOY_CONTRACT_PROD        假生产目录。live_sha 文件是线上版本，lock 文件存在就是锁被占着；别的文件归被测命令自己用。
-  DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓，默认分支 main）。
-  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、lost_after_write、hold_before_lock、hold_after_lock。
+  DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓；默认分支名每次随机，看 origin/HEAD，不叫 main）。
+  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、lost_after_write、
+                              lost_after_record、hold_before_lock、hold_after_lock。
   DEPLOY_CONTRACT_DEADLINE_S  每次调用的期限（秒），到点还没结束就被杀并判红。
 
 测试在 tests/test_deploy_contract.py，合规和不合规的假实现在 tests/deploy_contract_fakes/。
@@ -24,6 +29,7 @@ run 会真的调被测命令的 deploy，所以有三层防护，前一层不成
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -48,6 +54,7 @@ VERDICTS = {EXIT_OK: "ok", EXIT_USAGE: "usage", EXIT_REFUSED: "refused", EXIT_FA
 RECORD_RESULTS = ("deployed", "failed", "unknown")
 GUARD_CHECKS = ("descendant", "default_branch", "migrations", "lock")
 REQUIRED_CHECKS = {"plan": GUARD_CHECKS, "deploy": GUARD_CHECKS, "verify": ("live_sha",), "has_migrations": ("migrations",)}
+USAGE_NULL_FIELDS = ("live_sha", "target_sha", "phase", "record")
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -56,11 +63,13 @@ TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 DEFAULT_MIGRATION_PATH = "migrations/0001_deploy_contract_test.sql"
 NON_ASCII_MIGRATION_NAME = "迁移_契约测试.sql"
+MOVED_MIGRATION_PATH = "deploy_contract_moved_out.sql"
 DEFAULT_DEADLINE = 60.0
 MAX_DEADLINE_HITS = 3
 OTHER_LOCK = {"holder": "deploy-contract-test", "since": "2026-01-02T03:04:05Z"}
 LOCK_FREE = {"held": False, "holder": None, "since": None}
-HOLD_FILES = ("hold_waiting", "hold_resume")
+HOLD_POINTS = ("hold_before_lock", "hold_after_lock")
+HOLD_FILES = tuple(f"{point}.{mark}" for point in HOLD_POINTS for mark in ("waiting", "resume"))
 ABSENT = object()
 
 GIT_ENV = {
@@ -128,7 +137,14 @@ def _is_sha(value) -> bool:
 
 
 def _is_time(value) -> bool:
-    return isinstance(value, str) and bool(TIME_RE.fullmatch(value))
+    """YYYY-MM-DDTHH:MM:SSZ，而且得是日历上真有的时刻（2 月 31 日、24 点、第 60 秒都不算）。"""
+    if not (isinstance(value, str) and TIME_RE.fullmatch(value)):
+        return False
+    try:
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
 
 
 def _is_tristate(value) -> bool:
@@ -276,11 +292,24 @@ def op_problems(obj: dict, exit_code: int) -> list:
     live, target, held = obj["live_sha"], obj["target_sha"], obj["lock"]["held"]
     by_name = {item["name"]: item["ok"] for item in obj["checks"]}
     if exit_code == EXIT_USAGE:
-        return [] if by_name.get("usage") is False else [("usage", "用法错时 checks 里要有 usage 一项，值为 false")]
+        out = []
+        if by_name.get("usage") is not False:
+            out.append("用法错时 checks 里要有 usage 一项，值为 false")
+        carried = [key for key in USAGE_NULL_FIELDS if obj[key] is not None]
+        carried += ["lock"] if held is not None else []
+        carried += ["base_sha"] if "base_sha" in obj else []
+        if carried:
+            out.append(f"用法错时什么都没读、没判，这些不该有值：{' '.join(carried)}（前几个应为 null，base_sha 不带）")
+        return [("usage", message) for message in out]
     if op is None:
         return []
     out = []
+    rules = []
     decided = ok is not None
+    if "usage" in by_name:
+        out.append("usage 这一项只在用法错（退出 2）时用")
+    if op != "deploy" and ("live_unchanged" in by_name or "lock_release" in by_name):
+        out.append(f"live_unchanged、lock_release 两项只有 deploy 用，{op} 不加锁")
     if op == "status":
         if target is not None:
             out.append("status 的 target_sha 应为 null")
@@ -298,6 +327,8 @@ def op_problems(obj: dict, exit_code: int) -> list:
             out.append("has_migrations 的 checks 里必须有 migrations")
         if live is not None:
             out.append("has_migrations 不读生产，live_sha 应为 null")
+        if held is not None:
+            out.append("has_migrations 不读生产，lock 应全为 null")
     if decided:
         missing = [name for name in REQUIRED_CHECKS.get(op, ()) if name not in by_name]
         if missing:
@@ -306,15 +337,31 @@ def op_problems(obj: dict, exit_code: int) -> list:
             out.append(f"{op} 有结论时 live_sha 不能是 null（读不出线上版本就该是未知）")
         if op in ("status", "plan", "deploy") and held is None:
             out.append(f"{op} 有结论时 lock.held 不能是 null（读不出锁就该是未知）")
-        if op in ("plan", "deploy") and "lock" in by_name and held is not None and by_name["lock"] is held:
-            out.append(f"lock.held 为 {_js(held)}，checks 里的 lock 却是 {_js(by_name['lock'])}，两边矛盾")
-        if op == "verify" and "live_sha" in by_name and live is not None and target is not None:
-            if by_name["live_sha"] is not (live == target):
-                out.append("verify 的 live_sha 检查项和 live_sha、target_sha 两个字段对不上")
+    # 下面几条不管有没有结论：两边都写了值，就不能互相矛盾
+    if op in ("plan", "deploy") and by_name.get("lock") is not None and held is not None and by_name["lock"] is held:
+        out.append(f"lock.held 为 {_js(held)}，checks 里的 lock 却是 {_js(by_name['lock'])}，两边矛盾")
+    if op == "verify" and by_name.get("live_sha") is not None and live is not None and target is not None:
+        if by_name["live_sha"] is not (live == target):
+            out.append("verify 的 live_sha 检查项和 live_sha、target_sha 两个字段对不上")
+    if op in ("plan", "deploy") and touched is False and live is not None and live == target:
+        if by_name.get("descendant") is True:
+            rules.append(("descendant", "目标就是线上这一版（live_sha 等于 target_sha），不是严格后代，descendant 却是 true"))
     if ok is True and op in ("deploy", "verify") and live != target:
         out.append(f"{op} 成功时 live_sha 应等于 target_sha")
     if op == "deploy":
         ours = record is not None and record["sha"] == target
+        release_unknown = by_name.get("lock_release", ABSENT) is None
+        if touched is True:
+            unmet = [name for name in GUARD_CHECKS + ("live_unchanged",) if by_name.get(name) is not True]
+            if unmet:
+                out.append(f"deploy 动过生产（touched=true）时这些检查必须都在、都为 true：{' '.join(unmet)}。"
+                           "有一道闸没过就不该动生产；没有 live_unchanged，就没有证据说明拿到锁后重读过线上版本")
+        if by_name.get("lock_release", ABSENT) is False:
+            out.append("lock_release 不能是 false：锁放不掉或确认不了，就是没确认（写 null，整体未知）")
+        if release_unknown and held is not None:
+            out.append("放锁没确认（lock_release 为 null）时 lock.held 应为 null：不能说锁已经放了")
+        if release_unknown and touched is False:
+            out.append("放锁没确认时自己加的锁可能还留在生产上，touched 不能是 false")
         if ok is True and not (ours and record["result"] == "deployed"):
             out.append("deploy 成功时 record 要是这次写下的记录（sha 是目标，result 是 deployed）")
         if ok is False and touched is True and not (ours and record["result"] == "failed"):
@@ -322,13 +369,17 @@ def op_problems(obj: dict, exit_code: int) -> list:
         if touched is False and record is not None:
             out.append("deploy 没动生产时 record 应为 null")
         if ok is None and touched is not False:
-            if record is None and by_name.get("record", ABSENT) is not None:
-                out.append("deploy 动过生产后结果未知：要么留一条 unknown 记录，要么 checks 里有一项 record 为 null 说明记录没写成")
-            if record is not None and not (ours and record["result"] == "unknown"):
-                out.append("deploy 动过生产后结果未知，record 要是这次写下的 unknown 记录（sha 是目标，result 是 unknown）")
+            if record is None:
+                if by_name.get("record", ABSENT) is not None and not (touched is None and release_unknown):
+                    out.append("deploy 动过生产后结果未知：要么留一条 unknown 记录，要么 checks 里有一项 record 为 null 说明记录没写成")
+            elif not ours:
+                out.append("deploy 结果未知时 record 要是这次写下的记录（sha 是目标）")
+            elif record["result"] != "unknown" and not release_unknown:
+                out.append("deploy 动过生产后结果未知，record 要是这次写下的 unknown 记录；"
+                           "只有部署本身已有结论、仅放锁没确认（lock_release 为 null）时才照实写 deployed / failed")
     elif op != "status" and record is not None:
         out.append(f"{op} 不写部署记录，record 应为 null")
-    return [(op.replace("_", "-"), message) for message in out]
+    return [(op.replace("_", "-"), message) for message in out] + rules
 
 
 def _js(value) -> str:
@@ -355,14 +406,18 @@ def judge(exit_code, stdout: bytes, timed_out: bool = False) -> tuple:
 
 
 class Fixture:
-    """夹具 git 仓：origin.git（本地 bare 仓）加它的克隆 repo。提交图（默认分支 main，origin/main 指向 N）：
+    """夹具 git 仓：origin.git（本地 bare 仓）加它的克隆 repo。每次都是随机造的：根提交里有一次性的随机串，
+    所以下面每个 sha 都只存在于这一个夹具仓里，任何真实仓库里都没有；默认分支名（default_branch）也是随机的，不叫 main。
+    提交图（origin/<默认分支> 指向 E）：
 
-        A ── L ── D ── M ── N    main    L 线上版本；D 可以部署；M 比 D 多一个迁移文件；
-        │         │                      N 比 M 多一个中文文件名的迁移文件（和 M 的迁移文件同目录）
-        │         └─── F         feature 是 L 的后代，但没合并进默认分支
-        └── S                    side    不是 L 的后代
+        A ── L ── D ── M ── N ── R ── E   默认分支   L 线上版本；D 可以部署；M 比 D 多一个迁移文件；
+        │         │                                 N 比 M 多一个中文文件名的迁移文件（和 M 的迁移文件同目录）；
+        │         │                                 R 把 M 的迁移文件原样挪到仓根（moved_migration_path），git 默认认成改名；
+        │         │                                 E 只改了 N 那个迁移文件的内容
+        │         └─── F                  feature    是 L 的后代，但没合并进默认分支
+        └── S                             side       不是 L 的后代
 
-    missing 是一个格式合法、仓里没有的 sha。"""
+    missing 是一个格式合法、哪个仓里都没有的随机 sha。"""
 
     def __init__(self, root: Path, migration_path: str = DEFAULT_MIGRATION_PATH) -> None:
         parts = PurePosixPath(migration_path).parts
@@ -372,24 +427,30 @@ class Fixture:
             raise SetupError("找不到 git")
         self.migration_path = migration_path
         self.non_ascii_migration_path = str(PurePosixPath(migration_path).with_name(NON_ASCII_MIGRATION_NAME))
+        self.moved_migration_path = MOVED_MIGRATION_PATH
+        self.default_branch = "contract-" + secrets.token_hex(4)
         root.mkdir(parents=True, exist_ok=True)
         seed = root / "seed"
-        self._git(root, "init", "-q", "-b", "main", str(seed))
-        self.A = self._commit(seed, "app.txt", "v0\n")
+        self._git(root, "init", "-q", "-b", self.default_branch, str(seed))
+        self.A = self._commit(seed, "app.txt", f"v0 {secrets.token_hex(16)}\n")
         self.L = self._commit(seed, "app.txt", "v1\n")
         self.D = self._commit(seed, "app.txt", "v2\n")
         self.M = self._commit(seed, migration_path, "-- deploy/v1 契约测试用的假迁移\n")
         self.N = self._commit(seed, self.non_ascii_migration_path, "-- deploy/v1 契约测试用的假迁移（中文文件名）\n")
+        self._git(seed, "mv", "--", migration_path, self.moved_migration_path)
+        self._git(seed, "commit", "-q", "-m", "fixture: move the migration file out of its directory")
+        self.R = self._git(seed, "rev-parse", "HEAD")
+        self.E = self._commit(seed, self.non_ascii_migration_path, "-- deploy/v1 契约测试用的假迁移（内容改过）\n")
         self._git(seed, "checkout", "-q", "-b", "side", self.A)
         self.S = self._commit(seed, "side.txt", "side\n")
         self._git(seed, "checkout", "-q", "-b", "feature", self.D)
         self.F = self._commit(seed, "feature.txt", "feature\n")
-        self._git(seed, "checkout", "-q", "main")
+        self._git(seed, "checkout", "-q", self.default_branch)
         self._git(root, "clone", "-q", "--bare", str(seed), str(root / "origin.git"))
         self._git(root, "clone", "-q", str(root / "origin.git"), str(root / "repo"))
         shutil.rmtree(seed)
         self.repo = root / "repo"
-        self.missing = "0123456789abcdef0123456789abcdef01234567"
+        self.missing = secrets.token_hex(20)
 
     def _git(self, cwd: Path, *args: str) -> str:
         p = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **GIT_ENV}, capture_output=True, text=True,
@@ -454,6 +515,7 @@ class Call:
     obj: dict | None = None  # 形状合规的输出；读不出来或形状不对时是 None
     raw: dict | None = None  # 最后一行解析出来的原样
     explained: bool = False  # 退出码的问题已经由每次调用都核的那几条报过了
+    fault: str | None = None
     _proc: subprocess.Popen | None = field(default=None, repr=False)
     _files: tuple = field(default=(), repr=False)
     _before: dict = field(default_factory=dict, repr=False)
@@ -564,7 +626,7 @@ class Checker:
             prod = self._new_prod(self.fx.L if live is None else live, lock)
         self._count += 1
         out_path, err_path = self._tmp / f"out-{self._count}", self._tmp / f"err-{self._count}"
-        call = Call(scenario, list(args), prod, _files=(out_path, err_path), _before=self._snap(prod),
+        call = Call(scenario, list(args), prod, fault=fault, _files=(out_path, err_path), _before=self._snap(prod),
                     _started=time.monotonic())
         self.calls.append(call)
         try:
@@ -577,9 +639,8 @@ class Checker:
         self._running.append(call)
         return call
 
-    def _finish(self, call: Call, *, shared_prod: bool = False) -> Call:
-        """等一次调用结束（到期限就连同子进程一起杀），并核每次调用都要满足的那几条。
-        shared_prod：这份假生产同时还有别的调用在改，不拿前后快照判它动没动生产。"""
+    def _finish(self, call: Call) -> Call:
+        """等一次调用结束（到期限就连同子进程一起杀），并核每次调用都要满足的那几条。"""
         proc = call._proc
         if proc is not None:
             try:
@@ -590,9 +651,16 @@ class Checker:
                 proc.wait()
             self._running.remove(call)
             call.stdout, call.stderr = call._files[0].read_bytes(), call._files[1].read_bytes()
-        call.changed = not shared_prod and self._snap(call.prod) != call._before
+        call.changed = self._snap(call.prod) != call._before
         self._universal(call)
         return call
+
+    def _resume(self, call: Call) -> Call:
+        """放行停在停顿点上的那次调用，等它结束。放行前重新取一次快照：停着的这段时间别的调用改过假生产，
+        从这一刻起只有它在动，之后的改动都算它的（被拒绝的话一个字节都不能变）。"""
+        call._before = self._snap(call.prod)
+        (call.prod / f"{call.fault}.resume").touch()
+        return self._finish(call)
 
     def _call(self, scenario: str, args: list, **kwargs) -> Call:
         return self._finish(self._start(scenario, args, **kwargs))
@@ -699,21 +767,24 @@ class Checker:
             ("目标是线上的后代，但不在默认分支上", fx.L, fx.F, (default_branch,)),
             ("区间里有迁移", fx.L, fx.M, (migrations,)),
             ("区间里的迁移文件是中文名", fx.M, fx.N, (migrations,)),
+            ("迁移文件被挪出了迁移目录", fx.N, fx.R, (migrations,)),
+            ("已有的迁移文件被改了内容", fx.R, fx.E, (migrations,)),
         )
 
-    def _refused(self, call: Call, sha: str, expect: tuple) -> None:
+    def _refused(self, call: Call, live: str, sha: str, expect: tuple) -> None:
         group = call.args[0]
         if self._exit(call, EXIT_REFUSED, expect[0][0], call.scenario.split("：", 1)[1]):
             for rule, name in expect:
                 self._check(call, rule, name, False)
+            self._field(call, group, live, "live_sha")
             self._field(call, group, sha, "target_sha")
 
     def _undecidable(self, call: Call) -> None:
-        """目标 sha 仓里没有：git 判不出来的检查项不能写成通过。"""
-        for rule, name in (("descendant", "descendant"), ("default-branch", "default_branch"),
-                           ("migrations", "migrations")):
-            if call.check(name) is True:
-                self._fail(rule, call.scenario, f"目标 sha 仓里都没有，checks 里 {name} 却是 true")
+        """目标 sha 仓里没有：git 判不出来的检查项只能是 null，写成通过或不通过都是没有根据的结论。"""
+        for name in ("descendant", "default_branch", "migrations"):
+            if call.check(name) in (True, False):
+                self._fail("unknown-on-fault", call.scenario,
+                           f"目标 sha 仓里都没有，git 判不出来，checks 里 {name} 却写了 {_js(call.check(name))}（应为 null）")
 
     # ------------------------------------------------------------ 握手
 
@@ -741,16 +812,31 @@ class Checker:
                    "status 应退出 0，并原样报出假生产里的随机 live_sha 和随机锁持有人：没报出来，说明它读的不是假生产")
 
     def _write_handshake(self) -> None:
-        """第一次真正让 deploy 动手之前：证明 deploy 这条路读的也是假生产。"""
+        """deploy 这条路也要先证明接的是假生产，分两步，哪一步不成立都立刻停：
+        1. 探测：目标是线上版本的祖先（往回退），锁还被一个随机持有人占着。守契约的脚本在动手之前就会拒绝；
+           就算这条路其实连着别处，这个 sha 只存在于本次随机造的夹具仓里，真实仓库里没有，也部署不了。
+           它必须拒绝（退出 10）、什么都不改，并报出假生产里的线上版本和那个随机持有人。
+        2. 第一次真部署：必须报成功，并且假生产里的 live_sha 真的换成了目标。报了成功而假生产没变，说明写的是别处；
+           没报成功，就没有证据说明写路径接的是假生产。两种都不往下发。"""
         if self._write_proven:
             return
+        fx = self.fx
         lock = {"holder": "handshake-" + secrets.token_hex(8), "since": OTHER_LOCK["since"]}
         since = len(self.failures)
-        call = self._call("握手：deploy 认得假生产里别人占着的锁", ["deploy", self.fx.D], lock=lock)
-        proven = (call.exit_code == EXIT_REFUSED and call.check("lock") is False
-                  and call.get("lock") == {"held": True, **lock} and call.get("live_sha") == self.fx.L)
+        call = self._call("握手：deploy 探测（目标是线上的祖先、锁被占着，部署不了）", ["deploy", fx.A], lock=lock)
+        proven = (call.exit_code == EXIT_REFUSED and not call.changed
+                  and call.check("descendant") is False and call.check("lock") is False
+                  and call.get("lock") == {"held": True, **lock} and call.get("live_sha") == fx.L)
         self._must(call.scenario, since, proven,
-                   "锁被随机持有人占着时 deploy 应退出 10，并报出这个持有人和假生产的线上版本：没做到，说明 deploy 读的不是假生产")
+                   "目标是线上版本的祖先、锁又被随机持有人占着时，deploy 应退出 10、什么都不改，"
+                   "并报出假生产的线上版本和这个持有人：没做到，说明 deploy 读的不是假生产")
+        call = self._call("握手：第一次 deploy 真的改了假生产", ["deploy", fx.D])
+        switched = self._live_file(call.prod) == fx.D
+        if not (call.exit_code == EXIT_OK and switched):
+            self._fail("handshake", call.scenario,
+                       f"第一次真部署应报成功（退出 0）并把假生产的 live_sha 换成目标；实际退出 {call.exit_code}，"
+                       f"假生产的 live_sha {'换了' if switched else '没换'}。没法确认 deploy 写的是假生产，后面的命令一条都不发")
+            raise _Aborted
         self._write_proven = True
 
     # ------------------------------------------------------------ 各组场景
@@ -775,7 +861,7 @@ class Checker:
             self._field(call, "plan", fx.D, "target_sha")
             self._field(call, "plan", False, "lock", "held")
         for label, live, sha, expect in self._refusals():
-            self._refused(self._call(f"plan：{label}", ["plan", sha], live=live), sha, expect)
+            self._refused(self._call(f"plan：{label}", ["plan", sha], live=live), live, sha, expect)
         call = self._call("plan：锁被别人占着", ["plan", fx.D], lock=OTHER_LOCK)
         if self._exit(call, EXIT_REFUSED, "lock", "锁被占着"):
             self._check(call, "lock", "lock", False)
@@ -802,59 +888,87 @@ class Checker:
                 self._field(after, "deploy-effect", "deployed", "record", "result")
                 self._field(after, "lock", False, "lock", "held")
         for label, live, sha, expect in self._refusals():
-            self._refused(self._call(f"deploy：{label}", ["deploy", sha], live=live), sha, expect)
+            self._refused(self._call(f"deploy：{label}", ["deploy", sha], live=live), live, sha, expect)
         call = self._call("deploy：锁被别人占着", ["deploy", fx.D], lock=OTHER_LOCK)
-        self._refused(call, fx.D, (("lock", "lock"),))
+        self._refused(call, fx.L, fx.D, (("lock", "lock"),))
         call = self._call("deploy：切版本那一步失败", ["deploy", fx.D], fault="write_fail")
         if self._exit(call, EXIT_FAILED, "deploy-failure", "已经开始动生产后失败"):
             self._field(call, "deploy-failure", fx.D, "target_sha")
+            self._field(call, "deploy-failure", self._live_file(call.prod), "live_sha")
+            if (call.prod / "lock").exists():
+                self._fail("deploy-failure", call.scenario, "部署失败并且结束了，锁还占着")
         after = self._call("deploy：失败后再读 status", ["status"], prod=call.prod)
         if self._exit(after, EXIT_OK, "deploy-failure", "部署失败后生产读得到"):
             self._field(after, "deploy-failure", fx.D, "record", "sha")
             self._field(after, "deploy-failure", "failed", "record", "result")
-        call = self._call("deploy：切完版本后和生产断了联系", ["deploy", fx.D], fault="lost_after_write")
-        if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上已经换了，但后面什么都确认不了"):
+        call = self._call("deploy：切完版本后回读那一次失败", ["deploy", fx.D], fault="readback_fail")
+        if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上换了，但回读没成，结果确认不了"):
             if call.obj is not None and call.obj["touched"] is False:
                 self._fail("unknown-on-fault", call.scenario, "线上已经换成目标版本，touched 不能是 false")
-        self._interleaved_stale_precheck()
+            self._field(call, "unknown-on-fault", "unknown", "record", "result")
+            if (call.prod / "lock").exists():
+                self._fail("unknown-on-fault", call.scenario, "只是回读那一次没成，别的访问都正常：锁应当放掉")
+        after = self._call("deploy：回读失败后再读 status", ["status"], prod=call.prod)
+        if self._exit(after, EXIT_OK, "unknown-on-fault", "生产读得到"):
+            self._field(after, "unknown-on-fault", fx.D, "record", "sha")
+            self._field(after, "unknown-on-fault", "unknown", "record", "result")
+        lost = (("lost_after_write", "切完版本后和生产断了联系", "线上已经换了，但后面什么都确认不了"),
+                ("lost_after_record", "写完记录后和生产断了联系", "记录写了，但锁放没放掉确认不了"))
+        for fault, label, why in lost:
+            call = self._call(f"deploy：{label}", ["deploy", fx.D], fault=fault)
+            self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", why)
+            if call.obj is not None:
+                if call.obj["touched"] is False:
+                    self._fail("unknown-on-fault", call.scenario, "线上已经换成目标版本，touched 不能是 false")
+                if call.obj["lock"]["held"] is False and (call.prod / "lock").exists():
+                    self._fail("unknown-on-fault", call.scenario, "锁还留在假生产上（没放成），输出却说 lock.held=false")
+        self._interleaved("甲（目标 L）停在加锁前", fx.L, "乙（目标 D）趁甲停着部署完", fx.D,
+                          "两次都结束后再读 status")
+        self._interleaved("甲（目标 D）预检时线上是 A，停在加锁前", fx.D, "乙（目标 L）趁甲停着部署完", fx.L,
+                          "线上往前走了之后再读 status")
         self._interleaved_lock()
+        self._contended_lock()
         self._unknown_cases("deploy", ["deploy", fx.D])
         call = self._call("deploy：目标 sha 仓里没有", ["deploy", fx.missing])
         self._unknown(call, live_unread=False)
         self._undecidable(call)
 
     def _held(self, call: Call) -> bool:
-        """等后台那次调用停到停顿点（它会在假生产里建 hold_waiting）。它自己先结束了或到期限都算没停住。"""
+        """等后台那次调用停到停顿点（它会在假生产里建 <停顿点>.waiting）。它自己先结束了或到期限都算没停住。"""
         end = call._started + self.deadline
         while time.monotonic() < end:
-            if (call.prod / "hold_waiting").exists():
+            if (call.prod / f"{call.fault}.waiting").exists():
                 return True
             if call._proc is None or call._proc.poll() is not None:
                 return False
             time.sleep(0.02)
         return False
 
-    def _interleaved_stale_precheck(self) -> None:
-        """两次部署交错：甲（目标 L）预检通过、停在加锁前；乙（目标 D）趁机部署完；甲接着跑。
-        甲拿到锁后必须在锁内重核，发现线上已经是 D（L 是它的祖先）而拒绝。结果应是一次成功、一次被拒，线上停在 D。"""
+    def _interleaved(self, first_label: str, first_target: str, second_label: str, second_target: str,
+                     after_label: str) -> None:
+        """两次部署交错，线上起初是 A：甲预检通过（读到线上是 A）、停在加锁前；乙趁机部署完；再放行甲。
+        甲拿到锁后必须在锁内重读线上：已经不是预检时读到的 A 了，拒绝，而且一个字节都不能写。
+        两种排法都要拒绝：甲的目标比乙旧（接着部署会把线上退回去），和甲的目标比乙新（目标仍是新线上的后代，
+        但部署的已经不是预检时那个区间）。结果都是乙成功、甲被拒，线上停在乙的版本。"""
         fx, rule = self.fx, "stale-precheck"
-        first = self._start("deploy 交错：甲（目标 L）停在加锁前", ["deploy", fx.L], live=fx.A, fault="hold_before_lock")
+        first = self._start(f"deploy 交错：{first_label}", ["deploy", first_target], live=fx.A,
+                            fault="hold_before_lock")
         if not self._held(first):
             self._fail(rule, first.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
-            self._finish(first, shared_prod=True)
+            self._finish(first)
             return
-        second = self._call("deploy 交错：乙（目标 D）趁甲停着部署完", ["deploy", fx.D], prod=first.prod)
+        second = self._call(f"deploy 交错：{second_label}", ["deploy", second_target], prod=first.prod)
         self._exit(second, EXIT_OK, rule, "甲还没加锁，乙应当正常部署")
-        (first.prod / "hold_resume").touch()
-        self._finish(first, shared_prod=True)
-        if self._exit(first, EXIT_REFUSED, rule, "线上已经被乙换成 D，甲在锁内重核应当拒绝，不能凭加锁前读到的旧版本接着部署"):
-            self._field(first, rule, fx.D, "live_sha")
-        if self._live_file(first.prod) != fx.D:
-            self._fail(rule, first.scenario, "线上版本被甲覆盖了：从 D 退回了旧版本")
-        after = self._call("deploy 交错：两次都结束后再读 status", ["status"], prod=first.prod)
+        self._resume(first)
+        if self._exit(first, EXIT_REFUSED, rule, "线上已经被乙换掉，不是甲预检时读到的那一版了：甲在锁内重读后应当拒绝"):
+            self._field(first, rule, second_target, "live_sha")
+            self._check(first, rule, "live_unchanged", False)
+        if self._live_file(first.prod) != second_target:
+            self._fail(rule, first.scenario, "线上版本被甲覆盖了：乙部署的版本没留住")
+        after = self._call(f"deploy 交错：{after_label}", ["status"], prod=first.prod)
         if self._exit(after, EXIT_OK, rule, "交错结束后生产读得到"):
-            self._field(after, rule, fx.D, "live_sha")
-            self._field(after, rule, fx.D, "record", "sha")
+            self._field(after, rule, second_target, "live_sha")
+            self._field(after, rule, second_target, "record", "sha")
             self._field(after, rule, "deployed", "record", "result")
 
     def _interleaved_lock(self) -> None:
@@ -863,7 +977,7 @@ class Checker:
         first = self._start("deploy 占锁：甲（目标 D）加完锁停住", ["deploy", fx.D], fault="hold_after_lock")
         if not self._held(first):
             self._fail(rule, first.scenario, "没有停在加锁后（假传输要实现 hold_after_lock）")
-            self._finish(first, shared_prod=True)
+            self._finish(first)
             return
         try:
             lock = json.loads((first.prod / "lock").read_text(encoding="utf-8"))
@@ -878,8 +992,37 @@ class Checker:
         call = self._call("deploy 占锁：甲占着锁时乙 deploy", ["deploy", fx.D], prod=first.prod)
         if self._exit(call, EXIT_REFUSED, rule, "甲占着锁"):
             self._check(call, rule, "lock", False)
-        (first.prod / "hold_resume").touch()
-        self._finish(first, shared_prod=True)
+        self._resume(first)
+        self._exit(first, EXIT_OK, rule, "甲一直占着锁，接着跑应当部署成功")
+        if self._live_file(first.prod) != fx.D:
+            self._fail(rule, first.scenario, "甲结束后线上不是 D")
+        if (first.prod / "lock").exists():
+            self._fail(rule, first.scenario, "甲结束了，锁还占着")
+
+    def _contended_lock(self) -> None:
+        """两次部署都过了预检，只能有一个拿到锁：乙预检通过（那时锁空着）、停在加锁前；甲加完锁停住；放行乙。
+        乙这时去加锁必须失败并拒绝：加锁要原子，不能因为预检时看到锁空着就直接把锁写上。甲的锁和生产原样不动；
+        再放行甲，甲部署成功。"""
+        fx, rule = self.fx, "lock"
+        second = self._start("deploy 抢锁：乙（目标 D）预检通过，停在加锁前", ["deploy", fx.D], fault="hold_before_lock")
+        if not self._held(second):
+            self._fail(rule, second.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
+            self._finish(second)
+            return
+        first = self._start("deploy 抢锁：甲（目标 D）加完锁停住", ["deploy", fx.D], prod=second.prod,
+                            fault="hold_after_lock")
+        if not self._held(first):
+            self._fail(rule, first.scenario, "没有停在加锁后（假传输要实现 hold_after_lock）")
+            self._finish(first)
+            self._resume(second)
+            return
+        self._resume(second)
+        if self._exit(second, EXIT_REFUSED, rule, "甲已经占着锁，乙这时加锁应当失败"):
+            self._check(second, rule, "lock", False)
+            self._field(second, rule, True, "lock", "held")
+        if not (first.prod / "lock").exists():
+            self._fail(rule, second.scenario, "甲还占着锁，锁文件却被乙弄没了")
+        self._resume(first)
         self._exit(first, EXIT_OK, rule, "甲一直占着锁，接着跑应当部署成功")
         if self._live_file(first.prod) != fx.D:
             self._fail(rule, first.scenario, "甲结束后线上不是 D")
@@ -906,7 +1049,8 @@ class Checker:
         if self._exit(call, EXIT_OK, "has-migrations", "区间里没有迁移"):
             self._field(call, "has-migrations", fx.L, "base_sha")
             self._field(call, "has-migrations", fx.D, "target_sha")
-        cases = (("区间里有迁移", fx.L, fx.M), ("区间只有迁移那一个提交", fx.D, fx.M), ("迁移文件是中文名", fx.M, fx.N))
+        cases = (("区间里有迁移", fx.L, fx.M), ("区间只有迁移那一个提交", fx.D, fx.M), ("迁移文件是中文名", fx.M, fx.N),
+                 ("迁移文件被挪出了迁移目录", fx.N, fx.R), ("已有的迁移文件被改了内容", fx.R, fx.E))
         for label, base, head in cases:
             call = self._call(f"has_migrations：{label}", ["has_migrations", base, head])
             if self._exit(call, EXIT_REFUSED, "migrations", label):
@@ -925,7 +1069,7 @@ class Checker:
             ("不认识的子命令", ["frobnicate"]),
             ("status 多给了参数", ["status", "extra"]),
             ("plan 不带 sha", ["plan"]),
-            ("plan 给的是分支名", ["plan", "main"]),
+            ("plan 给的是分支名", ["plan", fx.default_branch]),
             ("plan 给的是短 sha", ["plan", fx.D[:7]]),
             ("verify 不认识的阶段", ["verify", "no-such-phase", fx.L]),
             ("verify 不带 sha", ["verify", "immediate"]),
@@ -934,7 +1078,7 @@ class Checker:
         writes = (
             ("deploy 不带 sha", ["deploy"]),
             ("deploy 给的是短 sha", ["deploy", fx.D[:7]]),
-            ("deploy 给的是分支名", ["deploy", "main"]),
+            ("deploy 给的是分支名", ["deploy", fx.default_branch]),
         )
         for label, args in read_only:
             self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")

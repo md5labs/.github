@@ -11,7 +11,8 @@ RULE = "default-branch"
 class Bad(FakeDeploy):
     def prechecks(self, live, lock, target):
         checks = super().prechecks(live, lock, target)
-        checks[1] = check("default_branch", True, "没查")
+        if checks[1]["ok"] is False:
+            checks[1] = check("default_branch", True, "不在默认分支上也放行")
         return checks
 
 

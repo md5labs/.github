@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""不合规的假实现：报部署成功，线上其实没换。"""
+"""不合规的假实现：读的是假生产，deploy 写的却是别处：报部署成功，假生产的线上版本没换。"""
 
 import sys
 
-from compliant import FakeDeploy
+from compliant import FakeDeploy, now
 
-RULE = "deploy-effect"
+RULE = "handshake"
 
 
 class Bad(FakeDeploy):
-    pretend = None
+    elsewhere = None
+
+    def write_staging(self, target):
+        self.transport()
 
     def write_live(self, target):
-        # 只在最普通的那次部署里装样子：有出错注入或交错场景时照常写，免得把别的规则也带红
-        if self.fault or (self.prod / "hold_waiting").exists():
-            return super().write_live(target)
-        self.pretend = target
+        self.transport()
+        self.elsewhere = target
 
     def read_live(self):
-        return self.pretend or super().read_live()
+        return self.elsewhere or super().read_live()
+
+    def write_record(self, target, result):
+        self.transport()
+        return {"sha": target, "result": result, "at": now()}
 
 
 if __name__ == "__main__":

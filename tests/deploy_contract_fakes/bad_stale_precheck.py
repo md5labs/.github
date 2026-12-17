@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：加锁前查过就算数，拿到锁后不重核。预检和加锁之间线上被别的部署换掉，它照旧部署，把线上退回旧版本。"""
+"""不合规的假实现：加锁前查过就算数，拿到锁后不重读线上。预检和加锁之间线上被别的部署换掉，它照旧部署，把线上退回旧版本。"""
 
 import sys
 
@@ -9,8 +9,9 @@ RULE = "stale-precheck"
 
 
 class Bad(FakeDeploy):
-    def deploy_locked(self, target):
-        names = ("descendant", "default_branch", "migrations", "lock")
+
+    def deploy_locked(self, target, baseline):
+        names = ("descendant", "default_branch", "migrations", "lock", "live_unchanged")
         return self.switch(target, [check(name, True, "加锁前查过") for name in names])
 
 

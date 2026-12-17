@@ -17,8 +17,8 @@ class Bad(FakeDeploy):
 
     def prechecks(self, live, lock, target):
         checks = super().prechecks(live, lock, target)
-        if self.planning:
-            checks[0] = check("descendant", True, "没查")
+        if self.planning and checks[0]["ok"] is False:
+            checks[0] = check("descendant", True, "不是后代也放行")
         return checks
 
 

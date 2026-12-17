@@ -3,16 +3,17 @@
 
 import sys
 
-from compliant import LOCK_FREE, FakeDeploy, check
+from compliant import FakeDeploy, check
 
 RULE = "deploy-failure"
 
 
 class Bad(FakeDeploy):
+
     def deploy_failed(self, target, phase, checks, error, live):
         (self.prod / "staging").unlink(missing_ok=True)
         checks.append(check(phase, False, error))
-        return self.emit("deploy", False, live=live, target=target, phase=phase, lock=LOCK_FREE, checks=checks)
+        return self.result("deploy", False, live=live, target=target, phase=phase, checks=checks)
 
 
 if __name__ == "__main__":

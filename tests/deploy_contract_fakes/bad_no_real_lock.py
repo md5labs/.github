@@ -3,20 +3,24 @@
 
 import sys
 
-from compliant import FakeDeploy
+from compliant import FakeDeploy, ProdError
 
 RULE = "lock"
 
 
 class Bad(FakeDeploy):
+
     def acquire_lock(self):
         self.transport()
         self.hold("hold_before_lock")
-        self.hold("hold_after_lock")
         return True
 
     def release_lock(self):
-        pass
+        try:
+            self.transport()
+        except ProdError:
+            return False
+        return True
 
 
 if __name__ == "__main__":
