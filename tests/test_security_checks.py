@@ -1214,7 +1214,6 @@ sys.exit(sc.main(sys.argv[1:]))
 '''
 
 
-@unittest.skipUnless(shutil.which("bash"), "没有 bash")
 class CheckStepTailTest(RepoCase):
     """四个检查步骤真实的 shell 开头和收尾（从 security.yml 里取）接上真实的 main()，只把检查本身换成假的；
     这一步实际的退出情况和实际写出的 GITHUB_OUTPUT 原样喂给汇总脚本。
