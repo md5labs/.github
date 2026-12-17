@@ -13,6 +13,10 @@ cwd 是被检查仓的检出目录。子命令：
   zizmor        跑 zizmor，改到的 .github 文件里 high 级别的发现变红
   deps          新依赖闸：新包名要写进 PR 描述、npm / PyPI 首次发布满 24 小时；来源认不出的判「无法核实」（红）
 参数都走环境变量（MODE、BASE、HEAD_SHA、DETAIL、LOCKFILE_RE、PR_BODY、PR_AUTHOR 和 runner 自带的那些）。
+
+四项检查（gitleaks / osv / zizmor / deps）给出结论时，main 往 GITHUB_OUTPUT 写 verdict=pass（返回 0）或 verdict=fail（返回 1）；
+检查没扫完（扫描器出错、区间取不到、锁文件解析不了，退出码也是 1）、脚本自己崩了、被信号终止时不写。工作流的汇总只认这个结论：
+步骤失败又没有 verdict=fail 的，记「未完成」而不是「不过」。
 """
 
 from __future__ import annotations
@@ -93,6 +97,15 @@ def write_output(**kv) -> None:
     with open(path, "a", encoding="utf-8") as fh:
         for k, v in kv.items():
             fh.write(f"{k}={v}\n")
+
+
+# 这次检查有没有扫完。没扫完时子命令照旧返回 1（红），但先调 no_verdict()，main 就不写 verdict。
+_no_verdict = False
+
+
+def no_verdict() -> None:
+    global _no_verdict
+    _no_verdict = True
 
 
 def reports_dir() -> str:
@@ -536,6 +549,7 @@ def cmd_gitleaks() -> int:
             raise
         problem, stats = f"扫描出错：{type(e).__name__}: {e}", {}
     if problem:
+        no_verdict()
         annotate(level, f"gitleaks 没扫完：{problem}", title="gitleaks")
         write_summary(note + ["## gitleaks", "", f"**没扫完：{problem}**", ""])
         return 0 if advisory else 1
@@ -695,6 +709,7 @@ def cmd_osv() -> int:
             summary.append("推送 / 定时只出清单，不变红。")
     except (Fail, subprocess.CalledProcessError) as e:
         msg = str(e) if isinstance(e, Fail) else f"git {' '.join(e.cmd[1:3])} 失败：{(e.stderr or b'').decode('utf-8', 'replace').strip()[-300:]}"
+        no_verdict()
         annotate("error", msg, title="osv-scanner")
         write_summary(["## osv-scanner", ""] + summary + ["", f"**没扫完：{msg}**"])
         return 1
@@ -762,6 +777,7 @@ def cmd_zizmor() -> int:
         fh.write(p.stderr)
     if p.returncode != 0:
         msg = f"zizmor 运行出错（退出码 {p.returncode}）：{' '.join(p.stderr[-600:].split())}"
+        no_verdict()
         annotate("error", msg, title="zizmor")
         write_summary(["## zizmor", "", f"**没扫完：{msg}**", ""])
         return 1
@@ -1349,7 +1365,8 @@ def cmd_deps() -> int:
     try:
         base_pkgs, _ = collect_deps(base)
         head_pkgs, skipped = collect_deps(head)
-    except Exception as e:  # 解析不了不能放过
+    except Exception as e:  # 解析不了不能放过：红，但闸没核，不算给了结论
+        no_verdict()
         annotate("error", f"解析锁文件失败：{e}", title="新依赖闸")
         return 1
     todo = changed_deps(base_pkgs, head_pkgs)
@@ -1386,13 +1403,21 @@ def cmd_deps() -> int:
 
 COMMANDS = {"prep": cmd_prep, "pin-configs": cmd_pin_configs, "gitleaks": cmd_gitleaks, "osv": cmd_osv,
             "zizmor": cmd_zizmor, "deps": cmd_deps}
+# 会给出结论的子命令。prep、pin-configs 不是检查：pin-configs 在检查步骤里先跑，它成功不等于检查有了结论。
+CHECK_COMMANDS = frozenset({"gitleaks", "osv", "zizmor", "deps"})
 
 
 def main(argv: list[str]) -> int:
+    global _no_verdict
     if len(argv) != 1 or argv[0] not in COMMANDS:
         print(f"用法：security_checks.py {{{'|'.join(COMMANDS)}}}", file=sys.stderr)
         return 2
-    return COMMANDS[argv[0]]()
+    _no_verdict = False
+    rc = COMMANDS[argv[0]]()
+    # 结论只在这里交：子命令正常返回 0 / 1、而且没说自己没扫完。抛异常、被信号终止都到不了这一行。
+    if argv[0] in CHECK_COMMANDS and rc in (0, 1) and not _no_verdict:
+        write_output(verdict="pass" if rc == 0 else "fail")
+    return rc
 
 
 if __name__ == "__main__":
