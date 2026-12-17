@@ -754,6 +754,7 @@ def workflow_steps(job_text: str) -> list[dict]:
     import re
     steps = []
     for chunk in re.split(r"^      - ", job_text.split("\n    steps:\n", 1)[1], flags=re.M)[1:]:
+        chunk = re.sub(r"(\n      #[^\n]*)+\s*\Z", "\n", chunk)  # 末尾的注释是写给下一步的
         def field(key, chunk=chunk):
             m = re.search(rf"^(?:        )?{key}: (.*)$", chunk, re.M)
             return m.group(1).strip() if m else None
@@ -774,19 +775,32 @@ class SummaryJobTest(unittest.TestCase):
         assert m, "security.yml 里找不到汇总步骤的内联脚本"
         return textwrap.dedent(m.group(1))
 
-    def run_steps(self, mode, outcomes):
-        """outcomes：步骤 id -> outcome；没给的步骤按成功算，值是 None 的当这一步不在 steps 上下文里。"""
-        steps = {i: {"outcome": "success", "conclusion": "success", "outputs": {}}
-                 for i in (*PREP_STEPS, *CHECK_STEPS, "upload")}
+    def run_steps(self, mode, outcomes, *, wanted=None, no_verdict=(), job_status=None):
+        """outcomes：步骤 id -> outcome；没给的步骤按成功算，值是 None 的当这一步不在 steps 上下文里。
+        wanted：按条件这次该跑的可选检查（zizmor、deps），不给就当「没被跳过的都该跑」；
+        no_verdict：失败、但没跑到出结论那一行的检查（超时、扫描器没装上），它们没有 finished 输出；
+        job_status：不给就按「有步骤被取消就是 cancelled」算。"""
+        def step(i, outcome):
+            # 检查步骤都带 continue-on-error，失败时 conclusion 仍是 success，判定只能看 outcome
+            verdict = i in CHECK_STEPS and outcome in ("success", "failure") and i not in no_verdict
+            return {"outcome": outcome, "conclusion": "success" if outcome == "failure" else outcome,
+                    "outputs": {"finished": "true"} if verdict else {}}
+        steps = {i: step(i, "success") for i in (*PREP_STEPS, *CHECK_STEPS, "upload")}
         for i, outcome in outcomes.items():
             if outcome is None:
                 del steps[i]
-            else:  # 检查步骤都带 continue-on-error，失败时 conclusion 仍是 success，判定只能看 outcome
-                steps[i] = {"outcome": outcome, "conclusion": "success" if outcome == "failure" else outcome, "outputs": {}}
+            else:
+                steps[i] = step(i, outcome)
+        if wanted is None:
+            wanted = [i for i in ("zizmor", "deps") if (steps.get(i) or {}).get("outcome") != "skipped"]
+        if job_status is None:
+            job_status = "cancelled" if any(s["outcome"] == "cancelled" for s in steps.values()) else "success"
         with tempfile.TemporaryDirectory() as d:
             summary = Path(d) / "s.md"
             p = subprocess.run([sys.executable, "-I", "-c", self.script()], capture_output=True, text=True,
-                               env={"STEPS": json.dumps(steps), "MODE": mode, "GITHUB_STEP_SUMMARY": str(summary)})
+                               env={"STEPS": json.dumps(steps), "MODE": mode, "GITHUB_STEP_SUMMARY": str(summary),
+                                    "ZIZMOR_WANTED": str("zizmor" in wanted).lower(), "DEPS_WANTED": str("deps" in wanted).lower(),
+                                    "JOB_STATUS": job_status})
             return p.returncode, p.stdout, summary.read_text()
 
     def run_summary(self, mode, gitleaks_result):
@@ -842,12 +856,71 @@ class SummaryJobTest(unittest.TestCase):
         # 改动范围没跑成（整个 job 一上来就被取消等），后面全是 skipped：不能报「全部通过」
         rc, out, summary = self.run_steps("", {i: "skipped" for i in (*PREP_STEPS, *CHECK_STEPS, "upload")})
         self.assertEqual(rc, 1, out)
-        self.assertIn("**不过：改动范围**", summary)
+        self.assertIn("**未完成：改动范围**", summary)
+        self.assertNotIn("全部通过", summary)
 
     def test_cancelled_check_is_red(self):
         rc, out, summary = self.run_steps("push", {"zizmor": "cancelled"})
         self.assertEqual(rc, 1, out)
-        self.assertIn("| zizmor | cancelled |", summary)
+        self.assertIn("| zizmor | cancelled（未完成） |", summary)
+        self.assertIn("**未完成：zizmor**", summary)
+        self.assertIn("::error title=security::未完成的检查：zizmor", out)
+        self.assertNotIn("全部通过", summary)
+
+    def test_pr_cancelled_during_gitleaks_is_unfinished_not_all_passed(self):
+        # PR 上 gitleaks 跑到一半运行被取消：必跑的 osv-scanner 还没开始，是 skipped。不能因为
+        # 「PR 上 gitleaks 不计入」加「跳过不算红」就报全部通过。job.status 拿不拿得到 cancelled 都一样。
+        for job_status in ("cancelled", "success"):
+            rc, out, summary = self.run_steps("pr", {"gitleaks": "cancelled", "osv": "skipped", "zizmor": "skipped",
+                                                     "deps": "skipped", "upload": "skipped"},
+                                              wanted=["zizmor"], job_status=job_status)
+            self.assertEqual(rc, 1, (job_status, out))
+            self.assertIn("| osv-scanner | skipped（未完成） |", summary)
+            self.assertIn("| zizmor | skipped（未完成） |", summary)
+            self.assertIn("| 新依赖闸 | skipped |", summary)
+            self.assertIn("**未完成：", summary)
+            self.assertIn("osv-scanner", summary.split("**未完成：", 1)[1].splitlines()[0])
+            self.assertNotIn("全部通过", summary)
+            self.assertIn("::error title=security::未完成的检查：", out)
+
+    def test_required_check_not_run_is_unfinished(self):
+        # gitleaks、osv-scanner 每次都该跑；改动范围成功了它们却是 skipped，只能是没跑到
+        for step, name in (("gitleaks", "gitleaks"), ("osv", "osv-scanner")):
+            rc, out, summary = self.run_steps("push", {step: "skipped", "zizmor": "skipped", "deps": "skipped"})
+            self.assertEqual(rc, 1, (step, out))
+            self.assertIn(f"| {name} | skipped（未完成） |", summary)
+            self.assertIn(f"**未完成：{name}**", summary)
+
+    def test_optional_check_skipped_counts_only_when_it_should_have_run(self):
+        for step, name in (("zizmor", "zizmor"), ("deps", "新依赖闸")):
+            rc, out, summary = self.run_steps("pr", {step: "skipped"}, wanted=[step])
+            self.assertEqual(rc, 1, (step, out))
+            self.assertIn(f"**未完成：{name}**", summary)
+            rc, out, summary = self.run_steps("pr", {step: "skipped"}, wanted=[])
+            self.assertEqual(rc, 0, (step, out))
+            self.assertIn(f"| {name} | skipped |", summary)
+            self.assertIn("全部通过（跳过的不算红）。", summary)
+
+    def test_failure_without_verdict_is_unfinished(self):
+        # 步骤超时、扫描器没装上：这一步失败了，但检查脚本没跑到出结论，写「未完成」而不是当成扫出了问题
+        rc, out, summary = self.run_steps("push", {"osv": "failure"}, no_verdict=["osv"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| osv-scanner | failure（未完成） |", summary)
+        self.assertIn("**未完成：osv-scanner**", summary)
+        self.assertNotIn("不过：", summary)
+        # 同一次里既有没跑完的、又有扫出问题的：两行都写
+        rc, out, summary = self.run_steps("push", {"osv": "failure", "gitleaks": "failure"}, no_verdict=["osv"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("**未完成：osv-scanner**", summary)
+        self.assertIn("**不过：gitleaks**", summary)
+
+    def test_job_cancelled_after_checks_is_unfinished(self):
+        # 检查都有结论了，运行在上传 / 汇总前后被取消：整个 job 反正是 cancelled，汇总不能写全部通过
+        rc, out, summary = self.run_steps("push", {"zizmor": "skipped", "deps": "skipped"}, job_status="cancelled")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("**未完成：", summary)
+        self.assertIn("取消", summary)
+        self.assertNotIn("全部通过", summary)
 
     def test_step_missing_from_context_is_red(self):
         # 工作流里步骤 id 改了名、汇总没跟着改：拿不到结果要判红，不能当跳过
@@ -855,10 +928,20 @@ class SummaryJobTest(unittest.TestCase):
             rc, out, summary = self.run_steps("push", {step: None})
             self.assertEqual(rc, 1, (step, out))
 
-    def test_pr_gitleaks_cancelled_or_missing_is_not_counted(self):
-        rc, out, summary = self.run_steps("pr", {"gitleaks": "cancelled"})
+    def test_pr_gitleaks_without_verdict_is_not_counted(self):
+        # PR 上 gitleaks 只提示：它自己超时、扫描器没装上都不计入（规则没变），别的检查照常算
+        rc, out, summary = self.run_steps("pr", {"gitleaks": "failure"}, no_verdict=["gitleaks"])
         self.assertEqual(rc, 0, out)
+        self.assertIn("| gitleaks | failure（PR 上只提示，不计入） |", summary)
+        self.assertIn("全部通过（跳过的不算红）。", summary)
+
+    def test_pr_gitleaks_cancelled_is_unfinished(self):
+        # 被取消不是 gitleaks 自己的结果，是整次运行没跑完
+        rc, out, summary = self.run_steps("pr", {"gitleaks": "cancelled"})
+        self.assertEqual(rc, 1, out)
         self.assertIn("| gitleaks | cancelled（PR 上只提示，不计入） |", summary)
+        self.assertIn("**未完成：", summary)
+        self.assertNotIn("全部通过", summary)
 
     def test_upload_failure_is_red(self):
         rc, out, summary = self.run_steps("push", {"upload": "failure"})
@@ -919,14 +1002,24 @@ class SingleJobWorkflowTest(unittest.TestCase):
                          "(steps.range.outputs.mode == 'pr' || steps.range.outputs.mode == 'push') && steps.range.outputs.lock_changed == 'true'")
         self.assertEqual(self.by_id["upload"]["if"], "always() && inputs.summary-detail")
 
+    def test_summary_is_told_which_optional_checks_should_have_run(self):
+        # 汇总要分清「按条件不该跑」和「该跑却没跑到」：两个条件和步骤自己的 if 必须是同一个式子
+        summary = self.steps[-1]["text"]
+        self.assertIn("          ZIZMOR_WANTED: ${{ " + self.by_id["zizmor"]["if"] + " }}\n", summary)
+        self.assertIn("          DEPS_WANTED: ${{ " + self.by_id["deps"]["if"] + " }}\n", summary)
+        self.assertIn("          JOB_STATUS: ${{ job.status }}\n", summary)
+
     def test_each_check_runs_its_own_subcommand(self):
         for i in CHECK_STEPS:
-            self.assertIn(f'python3 -I "$SECURITY_TOOL" {i}\n', self.by_id[i]["text"], i)
+            # 检查脚本给出结论（不管红绿）之后才记 finished；超时、扫描器没装上都到不了这一行，汇总按「未完成」算
+            self.assertTrue(self.by_id[i]["text"].rstrip().endswith(
+                f'rc=0\n          python3 -I "$SECURITY_TOOL" {i} || rc=$?\n'
+                '          echo "finished=true" >> "$GITHUB_OUTPUT"\n          exit "$rc"'), i)
         self.assertIn('python3 -I "$SECURITY_TOOL" prep\n', self.by_id["range"]["text"])
         # PR 上三个扫描器都先把配置换回 base 的版本；新依赖闸只读 git 对象，不用换
         for i in ("gitleaks", "osv", "zizmor"):
             text = self.by_id[i]["text"]
-            self.assertLess(text.index('python3 -I "$SECURITY_TOOL" pin-configs'), text.index(f'python3 -I "$SECURITY_TOOL" {i}\n'), i)
+            self.assertLess(text.index('python3 -I "$SECURITY_TOOL" pin-configs'), text.index(f'python3 -I "$SECURITY_TOOL" {i} '), i)
         self.assertNotIn("pin-configs", self.by_id["deps"]["text"])
 
     def test_no_checkout_keeps_credentials(self):

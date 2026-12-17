@@ -35,8 +35,9 @@
 #             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
 #             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
-#   汇总      上面任一红它就红，被跳过的不算红（zizmor、新依赖闸按上面的条件跳过），PR 上 gitleaks 的结果不计入；
-#             拿不到某一步的结果、报告上传失败也判红。各仓拿它当必过检查。
+#   汇总      上面任一红它就红，PR 上 gitleaks 的结果不计入。只有按条件本来就不该跑的检查（zizmor、新依赖闸）跳过才不算红；
+#             该跑的检查没有结论——运行被取消、步骤超时、扫描器没装上、没跑到、拿不到这一步的结果——写「未完成」并判红，
+#             不会写「全部通过」。报告上传失败也判红。各仓拿它当必过检查。
 #
 # 各仓的调用文件写法：
 #   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
@@ -163,6 +164,7 @@ jobs:
       # ---------------------------------------------------------------- 五项检查
       # 每项检查是一步：PR 上先把扫描器配置换回 base 的版本（PR 不能自己关检查），装扫描器（校验 SHA-256），再扫；
       # 中间任何一条命令失败这一步就失败。都带 continue-on-error：这一项红了，后面的检查照常跑，红绿由最后的汇总定。
+      # 检查脚本给出结论（不管红绿）之后才写 finished=true：超时、扫描器没装上都到不了那一行，汇总按「未完成」算。
       # 几项检查共用 security-src 这一棵工作树：各项只往 runner 的 temp 目录写报告，对工作树的改动只有「换扫描器配置」。
 
       # PR 上只提示：装不上、扫描器崩溃都不计入汇总（扫描步骤会把没扫完写成 warning）
@@ -190,7 +192,10 @@ jobs:
           }
           # 推送 / 定时装不上就到此为止（这一步失败）；PR 上接着跑扫描，由它报「没扫完」
           install_gitleaks || [ "$MODE" = pr ]
-          python3 -I "$SECURITY_TOOL" gitleaks
+          rc=0
+          python3 -I "$SECURITY_TOOL" gitleaks || rc=$?
+          echo "finished=true" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       - name: osv-scanner（扫锁文件里的已知漏洞）
         id: osv
@@ -212,7 +217,10 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 3 -o "$bin/osv-scanner" "$url" || { echo "::error::下载 osv-scanner 失败：$url"; exit 1; }
           echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c --quiet - || { echo "::error::osv-scanner 下载文件的 SHA-256 和钉的值不符"; exit 1; }
           chmod +x "$bin/osv-scanner"
-          python3 -I "$SECURITY_TOOL" osv
+          rc=0
+          python3 -I "$SECURITY_TOOL" osv || rc=$?
+          echo "finished=true" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       - name: zizmor（审 GitHub Actions 配置）
         id: zizmor
@@ -236,7 +244,10 @@ jobs:
           tar -xzf "$bin/zizmor.tar.gz" -C "$bin"
           rm -f "$bin/zizmor.tar.gz"
           [ -x "$bin/zizmor" ] || { echo "::error::zizmor 压缩包里没有 zizmor 可执行文件"; exit 1; }
-          python3 -I "$SECURITY_TOOL" zizmor
+          rc=0
+          python3 -I "$SECURITY_TOOL" zizmor || rc=$?
+          echo "finished=true" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       # 新依赖闸只读 git 对象（base、head 两棵树里的锁文件和 registry 配置），不看工作树，所以不用换扫描器配置
       - name: new-deps（新依赖闸：PR 上写进描述；npm / PyPI 首次发布满 24 小时；来源认不出的判无法核实）
@@ -261,7 +272,10 @@ jobs:
           rm -f "$dir/pyyaml.tar.gz"
           [ -f "$dir/yaml/__init__.py" ] || { echo "::error::PyYAML 源码包里没有 lib/yaml"; exit 1; }
           export SECURITY_PYDEPS="$dir"
-          python3 -I "$SECURITY_TOOL" deps
+          rc=0
+          python3 -I "$SECURITY_TOOL" deps || rc=$?
+          echo "finished=true" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       # ---------------------------------------------------------------- 报告和汇总
       - name: 上传报告
@@ -282,6 +296,10 @@ jobs:
         env:
           STEPS: ${{ toJSON(steps) }}
           MODE: ${{ steps.range.outputs.mode }}
+          # 这次按条件该不该跑 zizmor、新依赖闸：和那两步的 if 是同一个式子（测试核对），用来分清「不该跑」和「该跑没跑到」
+          ZIZMOR_WANTED: ${{ steps.range.outputs.mode == 'full' || steps.range.outputs.github_changed == 'true' }}
+          DEPS_WANTED: ${{ (steps.range.outputs.mode == 'pr' || steps.range.outputs.mode == 'push') && steps.range.outputs.lock_changed == 'true' }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -297,26 +315,54 @@ jobs:
           results = {"prep": prep, "gitleaks": outcome("gitleaks"), "osv": outcome("osv"), "zizmor": outcome("zizmor"), "deps": outcome("deps")}
           print("各步结果：" + json.dumps({k: outcome(k) for k in steps}, ensure_ascii=False))
           names = {"prep": "改动范围", "gitleaks": "gitleaks", "osv": "osv-scanner", "zizmor": "zizmor", "deps": "新依赖闸"}
+          # gitleaks、osv-scanner 每次都该跑；zizmor、新依赖闸按条件
+          wanted = {"gitleaks": True, "osv": True, "zizmor": os.environ.get("ZIZMOR_WANTED") == "true",
+                    "deps": os.environ.get("DEPS_WANTED") == "true"}
           # PR 上的 gitleaks 只提示，不计入红绿（推送 / 定时照常计入）
           advisory = {"gitleaks"} if os.environ.get("MODE") == "pr" else set()
+
+          def judge(check, result):
+              """ok：过了，或按条件本来就不该跑；failed：跑完了、结论是红；unfinished：被取消、超时、中途出错或没跑到，没有结论。"""
+              if result == "success":
+                  return "ok"
+              if check == "prep":
+                  # 改动范围没成功，后面的检查都没有可信的输入：它被跳过也算红
+                  return "failed" if result == "failure" else "unfinished"
+              if result == "skipped":
+                  # 改动范围没成功时后面全是跳过，只记改动范围那一条
+                  return "unfinished" if wanted[check] and prep == "success" else "ok"
+              if result == "failure" and ((steps.get(check) or {}).get("outputs") or {}).get("finished") == "true":
+                  return "failed"
+              return "unfinished"
+
           lines = ["## security 汇总", "", "| 检查 | 结果 |", "|---|---|"]
-          bad = []
+          failed, unfinished = [], []
           for check, result in results.items():
               if check in advisory:
                   lines.append(f"| {names[check]} | {result}（PR 上只提示，不计入） |")
                   continue
-              lines.append(f"| {names[check]} | {result} |")
-              # 改动范围没成功，后面的检查都没有可信的输入：它被跳过也算红
-              if result not in (("success",) if check == "prep" else ("success", "skipped")):
-                  bad.append(names[check])
+              verdict = judge(check, result)
+              lines.append(f"| {names[check]} | {result}{'（未完成）' if verdict == 'unfinished' else ''} |")
+              if verdict != "ok":
+                  (failed if verdict == "failed" else unfinished).append(names[check])
           upload = outcome("upload")
           if upload not in ("success", "skipped"):
-              lines.append(f"| 上传报告 | {upload} |")
-              bad.append("上传报告")
-          lines += ["", f"**不过：{'、'.join(bad)}**" if bad else "全部通过（跳过的不算红）。"]
+              lines.append(f"| 上传报告 | {upload}{'' if upload == 'failure' else '（未完成）'} |")
+              (failed if upload == "failure" else unfinished).append("上传报告")
+          # 运行被取消：哪怕各项检查都已经有结论，也不能写全部通过
+          cancelled = os.environ.get("JOB_STATUS") == "cancelled" or "cancelled" in map(outcome, steps)
+          lines.append("")
+          if unfinished or cancelled:
+              what = "、".join(unfinished) or "这次运行"
+              why = "运行被取消了" if cancelled else "超时、中途出错或没跑到"
+              lines.append(f"**未完成：{what}**（{why}，没有结论，不能当通过。）")
+              print(f"::error title=security::未完成的检查：{what}（{why}）")
+          if failed:
+              lines.append(f"**不过：{'、'.join(failed)}**")
+              print(f"::error title=security::不过的检查：{'、'.join(failed)}")
+          if not (failed or unfinished or cancelled):
+              lines.append("全部通过（跳过的不算红）。")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
               fh.write("\n".join(lines) + "\n")
-          if bad:
-              print(f"::error title=security::不过的检查：{'、'.join(bad)}")
-          sys.exit(1 if bad else 0)
+          sys.exit(1 if failed or unfinished or cancelled else 0)
           PY
