@@ -1,0 +1,113 @@
+# deploy/v1 部署契约测试（md5labs 各仓共用的可复用工作流）。
+# 各仓的部署脚本统一成 deploy/v1 契约（全文见同仓 docs/deploy-v1.md）：status / plan / deploy / verify / has_migrations，
+# 最后一行 JSON，统一退出码。本工作流拿调用方给的命令路径，在假生产目录和夹具 git 仓上把它的只读子命令（status、plan）
+# 跑一遍，逐条核契约：
+#   - 最后一行是 JSON，字段齐全、类型正确、没有契约之外的字段；退出码和 ok、touched 对得上；该有的检查项都在；
+#   - plan 该拒绝时拒绝（不是线上版本的后代、不在默认分支上、区间里有迁移、锁被占）；
+#   - 读生产失败、超时、读回来的内容认不出时报未知（退出 30），不当成正常值往下走；一样没读成时，另外读成了的照常报；
+#   - status、plan 跑完，假生产前后逐字节不变。
+# 被测命令的 deploy、verify、has_migrations 一次都不执行（脚本里执行被测命令的只有一处，那里写死了）；写路径的契约测试另做，
+# 放在断网、无凭据的容器里跑（LES-157）。
+# 判断逻辑在同仓 .github/scripts/deploy_contract.py（只用标准库，测试在 tests/test_deploy_contract.py），
+# 按本工作流自己的提交（job.workflow_sha）取，不读被测仓里的同名文件。
+#
+# 被测的是各仓自己的部署脚本，它接没接上假生产要跑了才知道，所以：
+#   - 固定跑在 GitHub 托管机上（用完即弃、没有生产凭据），不接受自托管 runner；脚本自己也会核，不是托管机就拒跑；
+#   - 先握手，握手不过后面的命令一条都不发：什么生产入口都不给时 status 必须拒绝运行，再让 status 读回假生产里
+#     一次性的随机标记。夹具仓每次随机造，发出去的 sha 和分支名真实仓库里都没有；
+#   - 跑被测命令时 HOME 是空的临时目录，环境变量只留 PATH、语言、TMPDIR 和 DEPLOY_CONTRACT_* 四个；本工作流不读任何 secret。
+# 被测命令怎么接假生产（DEPLOY_CONTRACT_PROD / DEPLOY_CONTRACT_REPO / DEPLOY_CONTRACT_FAULT / DEPLOY_CONTRACT_DEADLINE_S）
+# 见 docs/deploy-v1.md「契约测试」一节。被测命令可以是仓里一层只管接线的薄包装，后代检查、迁移检查、锁、JSON 和退出码
+# 必须出自真正的部署脚本。
+#
+# 各仓的调用文件写法（例子见 docs/deploy-v1.md）：
+#   on: pull_request（改到部署脚本时）
+#   jobs.deploy-contract.permissions: contents: read
+#   jobs.deploy-contract.uses: md5labs/.github/.github/workflows/deploy-contract.yml@<提交 SHA>
+#   with.command: 被测命令的路径（相对 working-directory，要有可执行位）
+#   with.working-directory: 跑被测命令的目录（相对仓根，默认仓根）
+#   with.groups: 还没对齐完的仓先只测已对齐的组（如 "status"），status、plan 都对齐后去掉这一项
+#   with.migration-path: 夹具仓里「带迁移的提交」新增的文件路径，要落在该仓判迁移的规则里
+# 检查名是「<调用方 job id> / contract」。和 gate 一样，它跑的是 PR 里的代码，结论只说明这份脚本守不守契约。
+name: deploy-contract
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: 被测命令的路径（相对 working-directory，要有可执行位）
+        type: string
+        required: true
+      working-directory:
+        description: 跑被测命令的目录（相对仓根）
+        type: string
+        default: "."
+      groups:
+        description: 要跑的测试组，空格隔开（status plan usage，默认全部）
+        type: string
+        default: status plan usage
+      migration-path:
+        description: 夹具仓里「带迁移的提交」新增的文件路径
+        type: string
+        default: migrations/0001_deploy_contract_test.sql
+      op-timeout:
+        description: 被测命令每次调用的期限（秒），到点没结束就杀掉并判红
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  contract:
+    name: contract
+    # 固定用 GitHub 托管机：契约测试要执行被测仓的部署脚本，不能放到可能有生产凭据的自托管 runner 上
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # 检出到单独的子目录、不留令牌：被测命令是仓里的代码，不给它任何凭据
+      - name: 检出被测仓
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: contract-src
+          persist-credentials: false
+
+      - name: 取契约测试脚本（本工作流同一提交的 .github/scripts）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .deploy-contract-tool
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: 把契约测试脚本挪出工作树
+        env:
+          TOOL_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOOL_SHA" ] || { echo "::error::拿不到本工作流所在的提交（job.workflow_sha 为空），不能确定契约测试脚本的版本"; exit 1; }
+          rm -rf "$RUNNER_TEMP/deploy-contract-tool"
+          mv .deploy-contract-tool/.github/scripts "$RUNNER_TEMP/deploy-contract-tool"
+          rm -rf .deploy-contract-tool
+          [ -f "$RUNNER_TEMP/deploy-contract-tool/deploy_contract.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/deploy_contract.py"; exit 1; }
+          echo "DEPLOY_CONTRACT_TOOL=$RUNNER_TEMP/deploy-contract-tool/deploy_contract.py" >> "$GITHUB_ENV"
+
+      - name: 跑 deploy/v1 契约测试
+        working-directory: contract-src
+        env:
+          COMMAND: ${{ inputs.command }}
+          WORKDIR: ${{ inputs.working-directory }}
+          GROUPS_TO_RUN: ${{ inputs.groups }}
+          MIGRATION_PATH: ${{ inputs.migration-path }}
+          OP_TIMEOUT: ${{ inputs.op-timeout }}
+        run: |
+          python3 -I "$DEPLOY_CONTRACT_TOOL" run --command "$COMMAND" --cwd "$WORKDIR" --groups "$GROUPS_TO_RUN" \
+            --migration-path "$MIGRATION_PATH" --op-timeout "$OP_TIMEOUT" --summary
