@@ -10,9 +10,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
@@ -775,16 +777,20 @@ class SummaryJobTest(unittest.TestCase):
         assert m, "security.yml 里找不到汇总步骤的内联脚本"
         return textwrap.dedent(m.group(1))
 
-    def run_steps(self, mode, outcomes, *, wanted=None, no_verdict=(), job_status=None):
+    def run_steps(self, mode, outcomes, *, wanted=None, no_verdict=(), job_status=None, outputs=None):
         """outcomes：步骤 id -> outcome；没给的步骤按成功算，值是 None 的当这一步不在 steps 上下文里。
         wanted：按条件这次该跑的可选检查（zizmor、deps），不给就当「没被跳过的都该跑」；
-        no_verdict：失败、但没跑到出结论那一行的检查（超时、扫描器没装上），它们没有 finished 输出；
+        no_verdict：检查脚本没交结论的检查（超时、被中断、扫描器没装上），它们没有 verdict 输出；
+        outputs：步骤 id -> 这一步实际写出的 outputs，给了就原样用（真跑 shell 收尾的测试用）；
         job_status：不给就按「有步骤被取消就是 cancelled」算。"""
         def step(i, outcome):
             # 检查步骤都带 continue-on-error，失败时 conclusion 仍是 success，判定只能看 outcome
-            verdict = i in CHECK_STEPS and outcome in ("success", "failure") and i not in no_verdict
-            return {"outcome": outcome, "conclusion": "success" if outcome == "failure" else outcome,
-                    "outputs": {"finished": "true"} if verdict else {}}
+            out = {}
+            if i in CHECK_STEPS and outcome in ("success", "failure") and i not in no_verdict:
+                out = {"verdict": "pass" if outcome == "success" else "fail"}
+            if outputs and i in outputs:
+                out = outputs[i]
+            return {"outcome": outcome, "conclusion": "success" if outcome == "failure" else outcome, "outputs": out}
         steps = {i: step(i, "success") for i in (*PREP_STEPS, *CHECK_STEPS, "upload")}
         for i, outcome in outcomes.items():
             if outcome is None:
@@ -848,9 +854,11 @@ class SummaryJobTest(unittest.TestCase):
             later = PREP_STEPS[PREP_STEPS.index(failed) + 1:]
             rc, out, summary = self.run_steps("", {failed: "failure", **{i: "skipped" for i in (*later, *CHECK_STEPS, "upload")}})
             self.assertEqual(rc, 1, (failed, out))
-            self.assertIn("| 改动范围 | failure |", summary)
+            # 改动范围这几步没有「不过」这种结论：没成功就是没跑完，后面的检查也都没跑
+            self.assertIn("| 改动范围 | failure（未完成） |", summary)
             self.assertIn("| osv-scanner | skipped |", summary)
-            self.assertIn("**不过：改动范围**", summary)
+            self.assertIn("**未完成：改动范围**", summary)
+            self.assertNotIn("不过：", summary)
 
     def test_prep_not_run_is_red(self):
         # 改动范围没跑成（整个 job 一上来就被取消等），后面全是 skipped：不能报「全部通过」
@@ -914,6 +922,22 @@ class SummaryJobTest(unittest.TestCase):
         self.assertIn("**未完成：osv-scanner**", summary)
         self.assertIn("**不过：gitleaks**", summary)
 
+    def test_verdict_must_match_the_step_result(self):
+        # 步骤成功但检查脚本没交 pass（不该出现）：不当通过
+        rc, out, summary = self.run_steps("push", {"osv": "success"}, no_verdict=["osv"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("**未完成：osv-scanner**", summary)
+        # 检查脚本刚交完 pass，步骤就被超时掐掉记成失败：没有「不过」的结论
+        rc, out, summary = self.run_steps("push", {"osv": "failure"}, outputs={"osv": {"verdict": "pass"}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("**未完成：osv-scanner**", summary)
+        self.assertNotIn("不过：", summary)
+        # 以前 shell 代写的标记不算结论
+        rc, out, summary = self.run_steps("push", {"osv": "failure"}, outputs={"osv": {"finished": "true"}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("**未完成：osv-scanner**", summary)
+        self.assertNotIn("不过：", summary)
+
     def test_job_cancelled_after_checks_is_unfinished(self):
         # 检查都有结论了，运行在上传 / 汇总前后被取消：整个 job 反正是 cancelled，汇总不能写全部通过
         rc, out, summary = self.run_steps("push", {"zizmor": "skipped", "deps": "skipped"}, job_status="cancelled")
@@ -946,7 +970,10 @@ class SummaryJobTest(unittest.TestCase):
     def test_upload_failure_is_red(self):
         rc, out, summary = self.run_steps("push", {"upload": "failure"})
         self.assertEqual(rc, 1, out)
-        self.assertIn("**不过：上传报告**", summary)
+        # 上传报告不是检查，失败了也不是「不过」
+        self.assertIn("| 上传报告 | failure（未完成） |", summary)
+        self.assertIn("**未完成：上传报告**", summary)
+        self.assertNotIn("不过：", summary)
         rc, out, summary = self.run_steps("push", {"upload": "skipped"})
         self.assertEqual(rc, 0, out)
         self.assertNotIn("上传报告", summary)
@@ -1011,15 +1038,17 @@ class SingleJobWorkflowTest(unittest.TestCase):
 
     def test_each_check_runs_its_own_subcommand(self):
         for i in CHECK_STEPS:
-            # 检查脚本给出结论（不管红绿）之后才记 finished；超时、扫描器没装上都到不了这一行，汇总按「未完成」算
-            self.assertTrue(self.by_id[i]["text"].rstrip().endswith(
-                f'rc=0\n          python3 -I "$SECURITY_TOOL" {i} || rc=$?\n'
-                '          echo "finished=true" >> "$GITHUB_OUTPUT"\n          exit "$rc"'), i)
+            script = step_script(i)
+            # 结论由检查脚本自己交：最后一句用 exec 把 shell 换成它，shell 不代写任何标记；
+            # 换之前（装扫描器那一段）收到 INT / TERM 就直接退出，不再往下跑检查
+            self.assertEqual(script[:2], ["set -euo pipefail", "trap 'exit 130' INT TERM"], i)
+            self.assertEqual(script[-1], f'exec python3 -I "$SECURITY_TOOL" {i}', i)
+            self.assertNotIn("GITHUB_OUTPUT", self.by_id[i]["text"], i)
         self.assertIn('python3 -I "$SECURITY_TOOL" prep\n', self.by_id["range"]["text"])
         # PR 上三个扫描器都先把配置换回 base 的版本；新依赖闸只读 git 对象，不用换
         for i in ("gitleaks", "osv", "zizmor"):
             text = self.by_id[i]["text"]
-            self.assertLess(text.index('python3 -I "$SECURITY_TOOL" pin-configs'), text.index(f'python3 -I "$SECURITY_TOOL" {i} '), i)
+            self.assertLess(text.index('python3 -I "$SECURITY_TOOL" pin-configs'), text.index(f'exec python3 -I "$SECURITY_TOOL" {i}'), i)
         self.assertNotIn("pin-configs", self.by_id["deps"]["text"])
 
     def test_no_checkout_keeps_credentials(self):
@@ -1028,6 +1057,283 @@ class SingleJobWorkflowTest(unittest.TestCase):
         for s in checkouts:
             self.assertIn("persist-credentials: false", s["text"])
         self.assertNotIn("zizmor: ignore", WORKFLOW.read_text().split("\njobs:\n", 1)[1])
+
+
+def parse_outputs(path: Path) -> dict:
+    out = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            k, _, v = line.partition("=")
+            out[k] = v
+    return out
+
+
+def step_script(step_id: str) -> list[str]:
+    """security.yml 里某一步 run: 的脚本，按行、去掉缩进。"""
+    import re
+    import textwrap
+    step = next(s for s in workflow_steps(workflow_jobs()["security"]) if s["id"] == step_id)
+    m = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", step["text"] + "\n", re.M)
+    assert m, f"{step_id} 这一步没有 run 脚本"
+    return textwrap.dedent(m.group(1)).rstrip("\n").split("\n")
+
+
+def step_tail(step_id: str, middle: str = "") -> str:
+    """这一步真实的开头（set -e，和紧跟着的 trap，如果有）加真实的收尾（调检查脚本那一句——前面有 rc=0 就带上——到脚本结束）。
+    中间装扫描器的命令换成 middle：测试机上没有 x64 的扫描器，也不该真去下载。"""
+    lines = step_script(step_id)
+    call = max(i for i, line in enumerate(lines) if f'python3 -I "$SECURITY_TOOL" {step_id}' in line)
+    start = call - 1 if lines[call - 1].strip() == "rc=0" else call
+    head = [lines[0]] + ([lines[1]] if lines[1].startswith("trap ") else [])
+    return "\n".join([*head, middle, *lines[start:]]) + "\n"
+
+
+class VerdictTest(RepoCase):
+    """security_checks.py 的 main：四项检查给出结论（返回 0 / 1）时往 GITHUB_OUTPUT 写 verdict=pass / fail；
+    没扫完、崩了、别的退出码都不写。工作流的汇总只认这个结论。"""
+
+    def run_main(self, cmd, func=None, env=None):
+        out_file = self.tmp / "gh-output"
+        out_file.unlink(missing_ok=True)
+        full = {"GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(self.tmp / "s.md"), "RUNNER_TEMP": str(self.tmp),
+                **(env or {})}
+        with mock.patch.dict(os.environ, full), mock.patch.dict(sc.COMMANDS, {cmd: func} if func else {}), \
+                redirect_stdout(io.StringIO()):
+            rc = sc.main([cmd])
+        return rc, parse_outputs(out_file)
+
+    def stub(self, name: str, body: str) -> dict:
+        """PATH 最前面放一个假的扫描器（sh 脚本）。"""
+        d = self.tmp / "bin"
+        d.mkdir(exist_ok=True)
+        (d / name).write_text("#!/bin/sh\n" + body + "\n")
+        (d / name).chmod(0o755)
+        return {"PATH": f"{d}{os.pathsep}{os.environ['PATH']}"}
+
+    REPORT = 'prev=; for a in "$@"; do [ "$prev" = --report-path ] && report=$a; prev=$a; done\n'
+
+    def test_pass_and_fail_are_verdicts(self):
+        for cmd in CHECK_STEPS:
+            self.assertEqual(self.run_main(cmd, lambda: 0), (0, {"verdict": "pass"}), cmd)
+            self.assertEqual(self.run_main(cmd, lambda: 1), (1, {"verdict": "fail"}), cmd)
+
+    def test_check_that_did_not_finish_gives_no_verdict(self):
+        def body():
+            sc.no_verdict()
+            return 1
+        for cmd in CHECK_STEPS:
+            self.assertEqual(self.run_main(cmd, body), (1, {}), cmd)
+        # 上一次的「没扫完」不带到下一次
+        self.assertEqual(self.run_main("osv", lambda: 1), (1, {"verdict": "fail"}))
+
+    def test_crash_gives_no_verdict(self):
+        def body():
+            raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            self.run_main("osv", body)
+        self.assertEqual(parse_outputs(self.tmp / "gh-output"), {})
+
+    def test_other_exit_codes_and_helper_commands_give_no_verdict(self):
+        self.assertEqual(self.run_main("osv", lambda: 3), (3, {}))
+        for cmd in ("prep", "pin-configs"):  # 这两个不是检查：pin-configs 在检查步骤里先跑，它的成功不能算成检查的结论
+            self.assertEqual(self.run_main(cmd, lambda: 0), (0, {}), cmd)
+            self.assertEqual(self.run_main(cmd, lambda: 1), (1, {}), cmd)
+
+    def test_gitleaks_verdicts_with_a_stub_scanner(self):
+        self.repo.write("a.txt", "x\n")
+        base = self.repo.commit()
+        env = {"MODE": "full", "BASE": "", "HEAD_SHA": base, "DETAIL": "true"}
+        clean = self.stub("gitleaks", self.REPORT + 'echo "[]" > "$report"; exit 0')
+        self.assertEqual(self.run_main("gitleaks", env={**env, **clean}), (0, {"verdict": "pass"}))
+        leak = self.stub("gitleaks", self.REPORT + """echo '[{"RuleID":"private-key","File":"k.pem","StartLine":1}]' > "$report"; exit 2""")
+        self.assertEqual(self.run_main("gitleaks", env={**env, **leak}), (1, {"verdict": "fail"}))
+        # 扫描器出错（退出码不对、没出报告）：红，但没有结论
+        broken = self.stub("gitleaks", "exit 7")
+        self.assertEqual(self.run_main("gitleaks", env={**env, **broken}), (1, {}))
+        # 扫描器被 kill
+        killed = self.stub("gitleaks", "kill -9 $$")
+        self.assertEqual(self.run_main("gitleaks", env={**env, **killed}), (1, {}))
+        # PR 上只提示、退出 0，同样没有结论
+        self.repo.write("b.txt", "y\n")
+        head = self.repo.commit()
+        self.assertEqual(self.run_main("gitleaks", env={**env, **broken, "MODE": "pr", "BASE": base, "HEAD_SHA": head}), (0, {}))
+
+    def test_osv_and_zizmor_scanner_errors_give_no_verdict(self):
+        self.repo.write("package-lock.json", npm_lockfile({}))
+        self.repo.write(".github/workflows/ci.yml", "on: push\njobs: {}\n")
+        head = self.repo.commit()
+        env = {"MODE": "full", "BASE": "", "HEAD_SHA": head, "DETAIL": "true"}
+        self.assertEqual(self.run_main("osv", env={**env, **self.stub("osv-scanner", "echo boom >&2; exit 127")}), (1, {}))
+        self.assertEqual(self.run_main("osv", env={**env, **self.stub("osv-scanner", "exit 0")}), (0, {"verdict": "pass"}))
+        self.assertEqual(self.run_main("zizmor", env={**env, **self.stub("zizmor", "echo boom >&2; exit 3")}), (1, {}))
+        self.assertEqual(self.run_main("zizmor", env={**env, **self.stub("zizmor", "echo '[]'")}), (0, {"verdict": "pass"}))
+
+    def test_deps_that_could_not_read_the_lockfiles_gives_no_verdict(self):
+        ok = npm_lockfile({"node_modules/a": {"resolved": "https://registry.npmmirror.com/a/-/a-1.0.0.tgz"}})
+        self.repo.write("package-lock.json", ok)
+        base = self.repo.commit("base")
+        self.repo.write("package-lock.json", "{ not json")
+        broken = self.repo.commit("broken")
+        self.repo.write("package-lock.json", npm_lockfile({"node_modules/a": {"resolved": "https://npm.corp.example/a/-/a-1.0.0.tgz"}}))
+        unknown = self.repo.commit("unknown")
+        env = {"MODE": "push", "BASE": base, "HEAD_SHA": base}
+        # 锁文件解析不了、base 取不到：红，但闸没核，没有结论
+        self.assertEqual(self.run_main("deps", env={**env, "HEAD_SHA": broken}), (1, {}))
+        self.assertEqual(self.run_main("deps", env={**env, "BASE": "0" * 40}), (1, {}))
+        # 核完了：来源认不出是闸给的「不过」，没有新包是「通过」
+        self.assertEqual(self.run_main("deps", env={**env, "HEAD_SHA": unknown}), (1, {"verdict": "fail"}))
+        self.assertEqual(self.run_main("deps", env=env), (0, {"verdict": "pass"}))
+
+
+# 假的检查脚本：真实的 security_checks.py 原样载入，只把这一项检查的函数体换掉，再走真实的 main()
+FAKE_TOOL = '''\
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("security_checks", os.environ["REAL_TOOL"])
+sc = importlib.util.module_from_spec(spec)
+sys.modules["security_checks"] = sc
+spec.loader.exec_module(sc)
+
+
+def body():
+    how = os.environ["FAKE_CHECK"]
+    if how == "crash":
+        raise RuntimeError("boom")
+    if how == "unfinished":
+        sc.no_verdict()
+        return 1
+    if how == "slow-fail":  # 先停一会儿（测试在这期间发信号），没人打断就正常给出「不过」
+        with open(os.environ["FAKE_STARTED"], "w") as fh:
+            fh.write(str(os.getpid()))
+        time.sleep(0.6)
+        return 1
+    return {"pass": 0, "fail": 1}[how]
+
+
+sc.COMMANDS[sys.argv[1]] = body
+sys.exit(sc.main(sys.argv[1:]))
+'''
+
+
+@unittest.skipUnless(shutil.which("bash"), "没有 bash")
+class CheckStepTailTest(RepoCase):
+    """四个检查步骤真实的 shell 开头和收尾（从 security.yml 里取）接上真实的 main()，只把检查本身换成假的；
+    这一步实际的退出情况和实际写出的 GITHUB_OUTPUT 原样喂给汇总脚本。
+    结论只能来自检查脚本自己：被 kill、被中断、崩了、没扫完，汇总都得写「未完成」，不能写「不过」或「全部通过」。"""
+
+    NAMES = {"gitleaks": "gitleaks", "osv": "osv-scanner", "zizmor": "zizmor", "deps": "新依赖闸"}
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.tmp / "gh-output"
+        self.started = self.tmp / "started"
+        tool = self.tmp / "fake_tool.py"
+        tool.write_text(FAKE_TOOL)
+        shim = self.tmp / "shim"
+        shim.mkdir()
+        (shim / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (shim / "python3").chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}", "SECURITY_TOOL": str(tool),
+                    "REAL_TOOL": str(SCRIPT), "FAKE_STARTED": str(self.started), "GITHUB_OUTPUT": str(self.out),
+                    "GITHUB_STEP_SUMMARY": str(self.tmp / "step.md"), "RUNNER_TEMP": str(self.tmp), "MODE": "push"}
+
+    def start(self, step, how, middle="", **env):
+        self.out.unlink(missing_ok=True)
+        self.started.unlink(missing_ok=True)
+        return subprocess.Popen(["bash", "-c", step_tail(step, middle)], env={**self.env, "FAKE_CHECK": how, **env},
+                                cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def wait_started(self, proc) -> int:
+        deadline = time.time() + 20
+        while not (self.started.exists() and self.started.read_text().strip()):
+            self.assertIsNone(proc.poll(), "还没跑到检查就退出了")
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+        return int(self.started.read_text())
+
+    def summary_for(self, step, returncode):
+        """这一步实际的结果（退出 0 是成功，别的都是失败）和实际的 outputs 喂给汇总，别的步骤都正常。"""
+        rc, _, summary = SummaryJobTest().run_steps("push", {step: "success" if returncode == 0 else "failure"},
+                                                    outputs={step: parse_outputs(self.out)})
+        return rc, summary
+
+    def assert_unfinished(self, step, returncode):
+        self.assertNotEqual(returncode, 0, step)
+        rc, summary = self.summary_for(step, returncode)
+        self.assertEqual(rc, 1, summary)
+        self.assertIn(f"**未完成：{self.NAMES[step]}**", summary)
+        self.assertNotIn("不过：", summary)
+        self.assertNotIn("全部通过", summary)
+
+    def test_pass_and_fail_come_through(self):
+        for step in CHECK_STEPS:
+            for how, code, line in (("pass", 0, "全部通过（跳过的不算红）。"), ("fail", 1, f"**不过：{self.NAMES[step]}**")):
+                proc = self.start(step, how)
+                _, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, code, (step, how, err))
+                rc, summary = self.summary_for(step, proc.returncode)
+                self.assertEqual(rc, code, summary)
+                self.assertIn(line, summary)
+                self.assertNotIn("未完成", summary)
+
+    def test_check_killed_with_sigkill_is_unfinished(self):
+        # 检查进程还没给出结论就被 kill -9（内存不够被系统杀、runner 清理进程树）
+        for step in CHECK_STEPS:
+            proc = self.start(step, "slow-fail")
+            os.kill(self.wait_started(proc), signal.SIGKILL)
+            proc.communicate(timeout=30)
+            self.assert_unfinished(step, proc.returncode)
+
+    def test_shell_interrupted_while_check_runs_is_unfinished(self):
+        # 步骤超时 / 取消时 runner 先只给这一步的 shell 发 SIGINT（不发给它的子进程），几秒后再发 SIGTERM。
+        # 检查哪怕在宽限期里自己退出了，也不算给出了结论。
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            for step in CHECK_STEPS:
+                proc = self.start(step, "slow-fail")
+                self.wait_started(proc)
+                os.kill(proc.pid, sig)
+                proc.communicate(timeout=30)
+                self.assertEqual(parse_outputs(self.out), {}, (step, sig))
+                self.assert_unfinished(step, proc.returncode)
+
+    def test_shell_interrupted_before_check_starts_is_unfinished(self):
+        # 中断落在装扫描器那一段：手头的命令结束后 shell 直接退出，不接着去跑检查
+        middle = """sh -c 'echo $$ > "$FAKE_STARTED"; sleep 0.6'"""
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            for step in CHECK_STEPS:
+                proc = self.start(step, "pass", middle)
+                self.wait_started(proc)
+                os.kill(proc.pid, sig)
+                proc.communicate(timeout=30)
+                self.assertEqual(parse_outputs(self.out), {}, (step, sig))
+                self.assert_unfinished(step, proc.returncode)
+
+    def test_crashed_or_unfinished_check_is_unfinished(self):
+        for how in ("crash", "unfinished"):
+            for step in CHECK_STEPS:
+                proc = self.start(step, how)
+                proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 1, (step, how))
+                self.assert_unfinished(step, proc.returncode)
+
+    def test_real_gitleaks_step_with_a_stub_scanner(self):
+        # 不换检查函数：真实的 cmd_gitleaks 调一个假的 gitleaks。扫描器自己被 kill -9，检查报「没扫完」，汇总是未完成
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        report = 'prev=; for a in "$@"; do [ "$prev" = --report-path ] && report=$a; prev=$a; done\n'
+        env = {"SECURITY_TOOL": str(SCRIPT), "MODE": "full", "BASE": "", "HEAD_SHA": "h" * 40, "DETAIL": "false",
+               "PATH": f"{bin_dir}{os.pathsep}{self.env['PATH']}"}
+        for body, code, line in ((report + 'echo "[]" > "$report"; exit 0', 0, "全部通过（跳过的不算红）。"),
+                                 (report + """echo '[{"RuleID":"private-key","File":"k.pem","StartLine":1}]' > "$report"; exit 2""",
+                                  1, "**不过：gitleaks**"),
+                                 ("kill -9 $$", 1, "**未完成：gitleaks**")):
+            (bin_dir / "gitleaks").write_text("#!/bin/sh\n" + body + "\n")
+            (bin_dir / "gitleaks").chmod(0o755)
+            proc = self.start("gitleaks", "unused", **env)
+            _, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, code, err)
+            rc, summary = self.summary_for("gitleaks", proc.returncode)
+            self.assertEqual(rc, code, summary)
+            self.assertIn(line, summary)
 
 
 class RegistryConfigTest(unittest.TestCase):

@@ -36,8 +36,10 @@
 #             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
 #   汇总      上面任一红它就红，PR 上 gitleaks 的结果不计入。只有按条件本来就不该跑的检查（zizmor、新依赖闸）跳过才不算红；
-#             该跑的检查没有结论——运行被取消、步骤超时、扫描器没装上、没跑到、拿不到这一步的结果——写「未完成」并判红，
-#             不会写「全部通过」。报告上传失败也判红。各仓拿它当必过检查。
+#             该跑的检查没有结论——运行被取消、步骤超时或被中断、检查进程被 kill、脚本崩了、扫描器出错没扫完、锁文件解析不了、
+#             扫描器没装上、没跑到、拿不到这一步的结果——写「未完成」并判红，不会写「全部通过」，也不会写成「不过」。
+#             有没有结论只认检查脚本自己交的 verdict（通过 / 不过）。改动范围那几步、报告上传不下结论，
+#             没成功同样记「未完成」。各仓拿它当必过检查。
 #
 # 各仓的调用文件写法：
 #   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
@@ -164,7 +166,10 @@ jobs:
       # ---------------------------------------------------------------- 五项检查
       # 每项检查是一步：PR 上先把扫描器配置换回 base 的版本（PR 不能自己关检查），装扫描器（校验 SHA-256），再扫；
       # 中间任何一条命令失败这一步就失败。都带 continue-on-error：这一项红了，后面的检查照常跑，红绿由最后的汇总定。
-      # 检查脚本给出结论（不管红绿）之后才写 finished=true：超时、扫描器没装上都到不了那一行，汇总按「未完成」算。
+      # 结论由检查脚本自己交：它给出通过 / 不过的那一刻往 GITHUB_OUTPUT 写 verdict=pass / fail（见 security_checks.py 的 main），
+      # shell 不代写任何标记。每步最后用 exec 把 shell 换成检查脚本：步骤超时 / 取消时 runner 发给这一步的 SIGINT、SIGTERM
+      # 直接落在检查脚本上，它没交结论就退出；换之前（换配置、装扫描器那一段）收到这两个信号，trap 让 shell 在手头的命令
+      # 结束后直接退出，不再往下跑检查。被 kill、脚本崩了、扫描器出错没扫完、扫描器没装上，同样没有结论，汇总都记「未完成」。
       # 几项检查共用 security-src 这一棵工作树：各项只往 runner 的 temp 目录写报告，对工作树的改动只有「换扫描器配置」。
 
       # PR 上只提示：装不上、扫描器崩溃都不计入汇总（扫描步骤会把没扫完写成 warning）
@@ -180,6 +185,7 @@ jobs:
           DETAIL: ${{ inputs.summary-detail }}
         run: |
           set -euo pipefail
+          trap 'exit 130' INT TERM
           if [ "$MODE" = pr ]; then python3 -I "$SECURITY_TOOL" pin-configs; fi
           bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"; PATH="$bin:$PATH"
           install_gitleaks() {
@@ -192,10 +198,7 @@ jobs:
           }
           # 推送 / 定时装不上就到此为止（这一步失败）；PR 上接着跑扫描，由它报「没扫完」
           install_gitleaks || [ "$MODE" = pr ]
-          rc=0
-          python3 -I "$SECURITY_TOOL" gitleaks || rc=$?
-          echo "finished=true" >> "$GITHUB_OUTPUT"
-          exit "$rc"
+          exec python3 -I "$SECURITY_TOOL" gitleaks
 
       - name: osv-scanner（扫锁文件里的已知漏洞）
         id: osv
@@ -210,6 +213,7 @@ jobs:
           DETAIL: ${{ inputs.summary-detail }}
         run: |
           set -euo pipefail
+          trap 'exit 130' INT TERM
           if [ "$MODE" = pr ]; then python3 -I "$SECURITY_TOOL" pin-configs; fi
           [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
           bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"; PATH="$bin:$PATH"
@@ -217,10 +221,7 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 3 -o "$bin/osv-scanner" "$url" || { echo "::error::下载 osv-scanner 失败：$url"; exit 1; }
           echo "$OSV_SCANNER_SHA256  $bin/osv-scanner" | sha256sum -c --quiet - || { echo "::error::osv-scanner 下载文件的 SHA-256 和钉的值不符"; exit 1; }
           chmod +x "$bin/osv-scanner"
-          rc=0
-          python3 -I "$SECURITY_TOOL" osv || rc=$?
-          echo "finished=true" >> "$GITHUB_OUTPUT"
-          exit "$rc"
+          exec python3 -I "$SECURITY_TOOL" osv
 
       - name: zizmor（审 GitHub Actions 配置）
         id: zizmor
@@ -235,6 +236,7 @@ jobs:
           DETAIL: ${{ inputs.summary-detail }}
         run: |
           set -euo pipefail
+          trap 'exit 130' INT TERM
           if [ "$MODE" = pr ]; then python3 -I "$SECURITY_TOOL" pin-configs; fi
           [ "$RUNNER_ARCH" = X64 ] || { echo "::error::只支持 x64 runner（当前 $RUNNER_ARCH）"; exit 1; }
           bin="$RUNNER_TEMP/security-bin"; mkdir -p "$bin"; PATH="$bin:$PATH"
@@ -244,10 +246,7 @@ jobs:
           tar -xzf "$bin/zizmor.tar.gz" -C "$bin"
           rm -f "$bin/zizmor.tar.gz"
           [ -x "$bin/zizmor" ] || { echo "::error::zizmor 压缩包里没有 zizmor 可执行文件"; exit 1; }
-          rc=0
-          python3 -I "$SECURITY_TOOL" zizmor || rc=$?
-          echo "finished=true" >> "$GITHUB_OUTPUT"
-          exit "$rc"
+          exec python3 -I "$SECURITY_TOOL" zizmor
 
       # 新依赖闸只读 git 对象（base、head 两棵树里的锁文件和 registry 配置），不看工作树，所以不用换扫描器配置
       - name: new-deps（新依赖闸：PR 上写进描述；npm / PyPI 首次发布满 24 小时；来源认不出的判无法核实）
@@ -264,6 +263,7 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
+          trap 'exit 130' INT TERM
           # PyYAML：纯 Python，校验 SHA-256；只给这一步用
           dir="$RUNNER_TEMP/security-pydeps"; mkdir -p "$dir"
           curl -fsSL --retry 3 --retry-delay 3 -o "$dir/pyyaml.tar.gz" "$PYYAML_URL" || { echo "::error::下载 PyYAML 失败：$PYYAML_URL"; exit 1; }
@@ -272,10 +272,7 @@ jobs:
           rm -f "$dir/pyyaml.tar.gz"
           [ -f "$dir/yaml/__init__.py" ] || { echo "::error::PyYAML 源码包里没有 lib/yaml"; exit 1; }
           export SECURITY_PYDEPS="$dir"
-          rc=0
-          python3 -I "$SECURITY_TOOL" deps || rc=$?
-          echo "finished=true" >> "$GITHUB_OUTPUT"
-          exit "$rc"
+          exec python3 -I "$SECURITY_TOOL" deps
 
       # ---------------------------------------------------------------- 报告和汇总
       - name: 上传报告
@@ -322,16 +319,19 @@ jobs:
           advisory = {"gitleaks"} if os.environ.get("MODE") == "pr" else set()
 
           def judge(check, result):
-              """ok：过了，或按条件本来就不该跑；failed：跑完了、结论是红；unfinished：被取消、超时、中途出错或没跑到，没有结论。"""
-              if result == "success":
-                  return "ok"
+              """ok：过了，或按条件本来就不该跑；failed：检查脚本交了「不过」的结论；unfinished：被取消、超时、中途出错或没跑到，没有结论。"""
               if check == "prep":
-                  # 改动范围没成功，后面的检查都没有可信的输入：它被跳过也算红
-                  return "failed" if result == "failure" else "unfinished"
+                  # 改动范围没成功，后面的检查都没有可信的输入：它失败、被跳过都算红。这几步不下结论，没成功就是没跑完
+                  return "ok" if result == "success" else "unfinished"
               if result == "skipped":
                   # 改动范围没成功时后面全是跳过，只记改动范围那一条
                   return "unfinished" if wanted[check] and prep == "success" else "ok"
-              if result == "failure" and ((steps.get(check) or {}).get("outputs") or {}).get("finished") == "true":
+              # 结论只认检查脚本自己交的 verdict，而且要和这一步的结果对得上：步骤成功 + pass 才是过，步骤失败 + fail 才是不过。
+              # 其余——被 kill、被中断、超时、脚本崩了、扫描器出错没扫完、扫描器没装上、被取消——都没有结论。
+              said = ((steps.get(check) or {}).get("outputs") or {}).get("verdict")
+              if result == "success" and said == "pass":
+                  return "ok"
+              if result == "failure" and said == "fail":
                   return "failed"
               return "unfinished"
 
@@ -347,8 +347,8 @@ jobs:
                   (failed if verdict == "failed" else unfinished).append(names[check])
           upload = outcome("upload")
           if upload not in ("success", "skipped"):
-              lines.append(f"| 上传报告 | {upload}{'' if upload == 'failure' else '（未完成）'} |")
-              (failed if upload == "failure" else unfinished).append("上传报告")
+              lines.append(f"| 上传报告 | {upload}（未完成） |")
+              unfinished.append("上传报告")
           # 运行被取消：哪怕各项检查都已经有结论，也不能写全部通过
           cancelled = os.environ.get("JOB_STATUS") == "cancelled" or "cancelled" in map(outcome, steps)
           lines.append("")
