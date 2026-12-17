@@ -1,4 +1,5 @@
-# 本仓自测：PR 上用本仓自己（同一提交）的 admission.yml 和 security.yml 跑一遍。
+# 本仓自测：PR 上用本仓自己（同一提交）的 admission.yml 和 security.yml 跑一遍；deploy-contract.yml 拿本仓自带的
+# 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。
 # 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
 name: self-check
 
@@ -30,3 +31,25 @@ jobs:
     with:
       runs-on: '"ubuntu-latest"'
       summary-detail: false
+
+  deploy-contract:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy-contract.yml
+    with:
+      command: tests/deploy_contract_fakes/compliant.py
+      op-timeout: 20
+
+  deploy-contract-tests:
+    name: deploy-contract-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 跑 deploy/v1 契约测试的单元测试
+        run: python3 -m unittest discover -s tests -p 'test_deploy_contract*.py'
