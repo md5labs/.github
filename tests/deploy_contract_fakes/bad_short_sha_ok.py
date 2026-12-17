@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：sha 参数不校验：分支名、短 sha 都收，自己解析成完整 sha 接着跑。"""
+"""不合规的假实现：sha 参数不校验：分支名、短 sha、大写的都收，自己解析成完整 sha 接着跑。"""
 
 import sys
 
@@ -14,8 +14,8 @@ class Bad(FakeDeploy):
 
     def parse(self, argv):
         op, args = super().parse(argv)
-        if op in ("plan", "deploy"):
-            p = self.git("rev-parse", "--verify", "--quiet", args[0] + "^{commit}")
+        if op == "plan":
+            p = self.git("rev-parse", "--verify", "--quiet", args[0].lower()[:40] + "^{commit}")
             if p is not None and p.returncode == 0:
                 args = [p.stdout.strip()]
         return op, args

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：verify 的输出多了一个契约里没有的字段。"""
+"""不合规的假实现：plan 的输出多了一个契约里没有的字段。"""
 
 import sys
 
@@ -10,8 +10,8 @@ RULE = "fields"
 
 class Bad(FakeDeploy):
     def write(self, result):
-        if result["op"] == "verify":
-            result["healthy"] = True
+        if result["op"] == "plan":
+            result["deployable"] = result["ok"]
         super().write(result)
 
 

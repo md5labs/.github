@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：verify 没通过（ok=false）却退出 0，调用方写 verify && 下一步就会放过去。"""
+"""不合规的假实现：plan 拒绝了（ok=false）却退出 0，调用方写 plan && deploy 就会放过去。"""
 
 import sys
 
@@ -10,7 +10,7 @@ RULE = "exit-ok-touched"
 
 class Bad(FakeDeploy):
     def exit_code(self, result):
-        if result["op"] == "verify" and result["ok"] is False:
+        if result["op"] == "plan" and result["ok"] is False:
             return EXIT_OK
         return super().exit_code(result)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：verify 的 JSON 后面又打了一行人话，最后一行不是 JSON。"""
+"""不合规的假实现：plan 的 JSON 后面又打了一行人话，最后一行不是 JSON。"""
 
 import sys
 
@@ -11,7 +11,7 @@ RULE = "last-line-json"
 class Bad(FakeDeploy):
     def write(self, result):
         super().write(result)
-        if result["op"] == "verify":
+        if result["op"] == "plan":
             print("done.")
 
 

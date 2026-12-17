@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""不合规的假实现：读生产失败时拿本地仓的 HEAD 顶替线上版本，照常往下走。"""
+"""不合规的假实现：读生产失败时拿本地仓的 HEAD 顶替线上版本、当成没人占锁，照常往下走。"""
 
 import sys
 
@@ -13,8 +13,6 @@ class Bad(FakeDeploy):
         try:
             return super().read_live()
         except ProdError:
-            if self.lost:
-                raise
             return self.git("rev-parse", "HEAD").stdout.strip()
 
     def read_lock(self):
@@ -22,12 +20,6 @@ class Bad(FakeDeploy):
             return super().read_lock()
         except ProdError:
             return dict(LOCK_FREE)
-
-    def read_record(self):
-        try:
-            return super().read_record()
-        except ProdError:
-            return None
 
 
 if __name__ == "__main__":

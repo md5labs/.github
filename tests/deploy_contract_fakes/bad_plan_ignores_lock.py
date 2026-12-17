@@ -3,21 +3,21 @@
 
 import sys
 
-from compliant import LOCK_FREE, FakeDeploy
+from compliant import LOCK_FREE, FakeDeploy, ProdError
 
 RULE = "lock"
 
 
 class Bad(FakeDeploy):
-    planning = False
-
     def op_plan(self, target):
-        self.planning = True
+        try:
+            self.read_live()
+            self.read_lock()
+        except ProdError:
+            # 线上版本或锁读不出时照常走，只在两样都读得到时违规，免得把别的规则也带红
+            return super().op_plan(target)
+        self.read_lock = lambda: dict(LOCK_FREE)
         return super().op_plan(target)
-
-    def read_lock(self):
-        lock = super().read_lock()
-        return dict(LOCK_FREE) if self.planning else lock
 
 
 if __name__ == "__main__":

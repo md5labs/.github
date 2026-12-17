@@ -1,7 +1,9 @@
 """deploy_contract.py（deploy-contract.yml 的判断逻辑）的测试。只用标准库：python3 -m unittest discover -s tests（在仓根）。
 
+契约测试（run）只发只读的 status 和 plan；judge 是纯解析，五个子命令的输出都判。写路径的契约测试另做（LES-157）。
 假实现在 tests/deploy_contract_fakes/：compliant.py 合规，bad_*.py 各违反契约的一条（文件里的 RULE 是它该被判红的那条规则）。
-这里证明：合规的全绿；不合规的每一个跑全量都只红在自己那一条上、不崩、别的场景和合规实现的表现一样。
+这里证明：合规的全绿；不合规的每一个跑全量都只红在自己那一条上、不崩、别的场景和合规实现的表现一样；
+任何测试组的组合下，被测命令收到的子命令都只有 status 和 plan（NoWriteCommandsTest）。
 
 契约测试只肯在 GitHub 托管机上跑。这里测的是本仓自带的假实现，用 HOSTED 这两个环境变量冒充托管机；
 「不是托管机就拒跑」另有用例（GateTest）。"""
@@ -600,7 +602,7 @@ class GateTest(unittest.TestCase):
 
 
 class HandshakeTest(HostedCase):
-    """先证明接的是假生产，证明不了就停：除了只读的 status，一条命令都不发。"""
+    """先证明接的是假生产，证明不了就停：握手只发只读的 status，不过的话后面一条命令都不发。"""
 
     USAGE = ('{"contract":"deploy/v1","repo":"md5labs/x","op":null,"ok":false,"live_sha":null,"target_sha":null,'
              '"touched":false,"phase":null,"checks":[{"name":"usage","ok":false,"detail":""}],'
@@ -626,7 +628,7 @@ class HandshakeTest(HostedCase):
                 self.assertEqual(logged(log), ["status"])
                 self.assertEqual([f.rule for f in checker.failures], ["handshake"])
 
-    def test_command_that_refuses_everything_still_never_gets_a_write(self):
+    def test_command_that_refuses_everything_is_stopped_at_the_second_status(self):
         # 像老脚本那样：不认识 status，一律按用法错退出 2。第一步握手碰巧过了，第二步读不回一次性标记，照样停
         command, log = recorder(self.tmp, f"echo '{self.USAGE}'\nexit 2\n")
         checker = self.run_groups(command, dc.GROUPS)
@@ -643,60 +645,35 @@ class HandshakeTest(HostedCase):
         self.assertEqual([c.args for c in checker.calls], [["status"]])
         self.assertEqual([f.rule for f in checker.failures], ["handshake"])
 
-    def test_unwired_deploy_path_only_gets_a_probe_that_cannot_deploy(self):
-        # status 接对了、deploy 没接：能发出去的只有一条探测，目标是线上版本的祖先、锁还被别人占着，
-        # 而且这个 sha 只存在于本次随机造的夹具仓里。探测没过就停，可以部署的目标一条都不发
-        for groups in (dc.GROUPS, ("deploy",), ("usage",)):
-            with self.subTest(groups=groups):
-                checker = self.run_groups(FAKES / "bad_deploy_unwired.py", groups)
-                deploys = [c for c in checker.calls if c.args[:1] == ["deploy"]]
-                self.assertEqual([c.args for c in deploys], [["deploy", self.fx.A]])
-                self.assertIs(checker.calls[-1], deploys[0], "探测没过之后不该再有任何调用")
-                self.assertEqual([f.rule for f in checker.failures], ["handshake"])
-
-    def test_deploy_swallowed_by_a_wrapper_only_gets_the_probe(self):
-        # 包装脚本：别的子命令交给合规实现，deploy 什么都不做直接退出 0
-        body = f'case "$1" in deploy) exit 0;; esac\nexec "{COMPLIANT}" "$@"\n'
-        for groups in (dc.GROUPS, ("deploy",), ("usage",)):
-            with self.subTest(groups=groups):
-                command, log = recorder(self.tmp, body)
+    def test_status_that_breaks_the_output_contract_during_the_handshake_is_stopped(self):
+        # 握手那次 status 读对了假生产，但输出本身不合规（多一个字段、退出码对不上、改了假生产）：一样算握手没过
+        # 第一步（没给入口）原样交给合规实现，只在第二步（给了假生产）动手脚
+        bodies = {
+            "多了一个字段": 'printf \'%s\\n\' "$out" | sed \'$ s/^{/{"extra":1,/\'; exit $code\n',
+            "退出码对不上": 'printf \'%s\\n\' "$out"; exit 10\n',
+            "最后一行不是 JSON": 'printf \'%s\\ndone.\\n\' "$out"; exit $code\n',
+            "改了假生产": 'printf \'%s\\n\' "$out"; touch "$DEPLOY_CONTRACT_PROD/seen"; exit $code\n',
+        }
+        head = (f'out=$("{COMPLIANT}" "$@"); code=$?\n'
+                'if [ -z "$DEPLOY_CONTRACT_PROD" ]; then printf \'%s\\n\' "$out"; exit $code; fi\n')
+        for name, body in bodies.items():
+            with self.subTest(name):
+                command, log = recorder(self.tmp, head + body)
                 log.unlink(missing_ok=True)
-                checker = self.run_groups(command, groups)
-                self.assertEqual([l for l in logged(log) if l.startswith("deploy")], ["deploy " + self.fx.A])
-                self.assertEqual(logged(log)[-1], "deploy " + self.fx.A)
+                checker = self.run_groups(command, dc.GROUPS)
+                self.assertEqual(logged(log), ["status", "status"])
                 self.assertEqual([f.rule for f in checker.failures], ["handshake"])
 
-    def test_first_real_deploy_must_change_the_fake_production(self):
-        # 探测过了（读的是假生产），但第一次真部署报成功、假生产却没变：写的不知道是哪儿，立刻停
-        for groups in (dc.GROUPS, ("deploy",), ("usage",)):
-            with self.subTest(groups=groups):
-                checker = self.run_groups(FAKES / "bad_deploy_no_effect.py", groups)
-                deploys = [c for c in checker.calls if c.args[:1] == ["deploy"]]
-                self.assertEqual([c.args for c in deploys], [["deploy", self.fx.A], ["deploy", self.fx.D]])
-                self.assertEqual((deploys[1].exit_code, deploys[1].changed), (0, False))
-                self.assertIs(checker.calls[-1], deploys[1], "握手没过之后不该再有任何调用")
-                self.assertEqual([f.rule for f in checker.failures], ["handshake"])
-
-    def test_refusing_the_first_real_deploy_also_stops_the_run(self):
-        # deploy 一律拒绝（没动生产）：写路径没被证明接的是假生产，同样不往下发
-        body = (f'if [ "$1" = deploy ] && [ "$2" = "{self.fx.D}" ]; then set -- deploy "{self.fx.A}"; fi\n'
-                f'exec "{COMPLIANT}" "$@"\n')
-        command, log = recorder(self.tmp, body)
-        checker = self.run_groups(command, ("deploy",))
-        self.assertEqual([l for l in logged(log) if l.startswith("deploy")],
-                         ["deploy " + self.fx.A, "deploy " + self.fx.D])
-        self.assertIn("handshake", [f.rule for f in checker.failures])
-        self.assertEqual(checker.calls[-1].args, ["deploy", self.fx.D])
-
-    def test_every_deploy_target_comes_from_this_runs_fixture(self):
-        checker = self.run_groups(COMPLIANT, dc.GROUPS)
-        self.assertEqual([str(f) for f in checker.failures], [])
-        fx = self.fx
-        known = {getattr(fx, n) for n in "ALDMNRESF"} | {fx.missing, fx.D[:7], fx.default_branch}
-        targets = [c.args[1] for c in checker.calls if c.args[:1] == ["deploy"] and len(c.args) > 1]
-        self.assertGreater(len(targets), 20)
-        self.assertEqual(set(targets) - known, set())
-        self.assertNotIn("main", targets)
+    def test_handshake_markers_are_random_every_run(self):
+        seen = []
+        for _ in range(2):
+            checker = self.run_groups(COMPLIANT, ("usage",))
+            self.assertEqual([str(f) for f in checker.failures], [])
+            second = checker.calls[1]
+            seen.append((second.obj["live_sha"], second.obj["lock"]["holder"]))
+            self.assertRegex(second.obj["live_sha"], r"^[0-9a-f]{40}$")
+        self.assertNotEqual(seen[0][0], seen[1][0])
+        self.assertNotEqual(seen[0][1], seen[1][1])
 
 
 class FakesTest(unittest.TestCase):
@@ -726,39 +703,33 @@ class FakesTest(unittest.TestCase):
 
     @staticmethod
     def signature(call: dc.Call) -> tuple:
-        """一次调用里看得见的行为：退出码、结论、动没动、线上版本、各项检查。时间和进程号不比。"""
+        """一次调用里看得见的行为：退出码、结论、动没动、线上版本、锁、记录、各项检查。"""
         raw = call.raw or {}
         checks = raw.get("checks")
         checks = sorted((c.get("name"), c.get("ok")) for c in checks) if isinstance(checks, list) else checks
         return (call.args, call.exit_code, raw.get("ok"), raw.get("touched"), raw.get("live_sha"), raw.get("phase"),
-                (raw.get("record") or {}).get("result"), checks, call.changed)
+                raw.get("lock"), raw.get("record"), checks, call.changed)
+
+    def scenario(self, name: str) -> dc.Call:
+        return {c.scenario: c for c in self.results[COMPLIANT].calls}[name]
 
     def test_compliant_fake_passes_every_scenario(self):
         checker = self.results[COMPLIANT]
         self.assertEqual([str(f) for f in checker.failures], [])
-        self.assertGreater(len(checker.scenarios), 100)
+        self.assertGreater(len(checker.scenarios), 50)
         self.assertEqual(len(set(checker.scenarios)), len(checker.scenarios), "场景名不能重")
         self.assertEqual(len(checker.calls), len(checker.scenarios))
         self.assertEqual([c.scenario for c in checker.calls if b"Traceback" in c.stderr], [])
+        self.assertEqual([c.scenario for c in checker.calls if c.changed], [], "只读子命令不改假生产")
 
-    def test_first_calls_are_read_only_and_rollback_is_never_called(self):
-        calls = self.results[COMPLIANT].calls
-        self.assertEqual([c.args for c in calls[:2]], [["status"], ["status"]])
-        self.assertFalse([c.args for c in calls if "rollback" in c.args], "契约里没有 rollback，测试里也不调")
-        deploys = [c for c in calls if c.args[:1] == ["deploy"]]
-        probe, first_real = deploys[0], deploys[1]
-        self.assertEqual((probe.args, probe.exit_code, probe.changed), (["deploy", self.fx.A], 10, False),
-                         "第一次 deploy 是探测：目标是线上的祖先、锁被占着，必须拒绝")
-        self.assertEqual((probe.check("descendant"), probe.check("lock")), (False, False))
-        self.assertEqual((first_real.args, first_real.exit_code, first_real.changed),
-                         (["deploy", self.fx.D], 0, True), "第二次是握手的后一半：真的把假生产换成了目标")
-        self.assertTrue(first_real.scenario.startswith("握手"))
-
-    def test_repeated_timeouts_stop_the_run(self):
-        calls = self.results[FAKES / "bad_timeout_hangs.py"].calls
-        timeouts = [c for c in calls if c.timed_out]
-        self.assertEqual(len(timeouts), dc.MAX_DEADLINE_HITS)
-        self.assertIs(calls[-1], timeouts[-1], "第三次超时之后不再往下跑")
+    def test_only_status_and_plan_are_ever_run_against_any_fake(self):
+        for path, checker in self.results.items():
+            with self.subTest(path.name):
+                self.assertEqual([c.args for c in checker.calls[:1]], [["status"]], "第一条是握手的 status")
+                self.assertEqual({c.args[0] for c in checker.calls} - {"status", "plan"}, set())
+                flat = [a for c in checker.calls for a in c.args]
+                for name in ("deploy", "verify", "has_migrations", "rollback"):
+                    self.assertNotIn(name, flat)
 
     def test_each_group_runs_alone(self):
         for group in dc.GROUPS:
@@ -768,82 +739,55 @@ class FakesTest(unittest.TestCase):
                 self.assertEqual([str(f) for f in checker.failures], [])
                 self.assertGreater(len(checker.scenarios), 2, "握手之外还要有本组的场景")
 
-    def test_interleaved_deploys_end_with_one_success_and_one_refusal(self):
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        first = calls["deploy 交错：甲（目标 L）停在加锁前"]
-        second = calls["deploy 交错：乙（目标 D）趁甲停着部署完"]
-        self.assertEqual((second.exit_code, second.obj["ok"], second.obj["live_sha"]), (0, True, self.fx.D))
-        self.assertEqual((first.exit_code, first.obj["ok"], first.obj["touched"]), (10, False, False))
-        self.assertEqual(first.obj["live_sha"], self.fx.D, "甲在锁内重读到了乙换上的版本")
-        self.assertEqual((first.check("live_unchanged"), first.check("descendant")), (False, False))
-        self.assertFalse(first.changed, "被拒的甲在乙结束之后什么都没改")
-        after = calls["deploy 交错：两次都结束后再读 status"]
-        self.assertEqual((after.obj["live_sha"], after.obj["record"]["result"]), (self.fx.D, "deployed"))
-
-    def test_interleaved_deploy_is_refused_when_live_moved_forward_under_it(self):
-        # A → L → D：甲要部署 D，预检时线上是 A；乙先把线上换成 L。D 仍是 L 的后代，但甲被批准的区间已经变了，必须拒绝
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        first = calls["deploy 交错：甲（目标 D）预检时线上是 A，停在加锁前"]
-        second = calls["deploy 交错：乙（目标 L）趁甲停着部署完"]
-        self.assertEqual((second.exit_code, second.obj["live_sha"]), (0, self.fx.L))
-        self.assertEqual((first.exit_code, first.obj["ok"], first.obj["touched"], first.changed), (10, False, False, False))
-        self.assertEqual(first.obj["live_sha"], self.fx.L)
-        self.assertEqual((first.check("live_unchanged"), first.check("descendant")), (False, True))
-        after = calls["deploy 交错：线上往前走了之后再读 status"]
-        self.assertEqual((after.obj["live_sha"], after.obj["record"]["sha"]), (self.fx.L, self.fx.L))
-
-    def test_lost_connection_after_the_record_is_unknown_and_never_claims_the_lock_is_free(self):
-        call = {c.scenario: c for c in self.results[COMPLIANT].calls}["deploy：写完记录后和生产断了联系"]
-        self.assertEqual((call.exit_code, call.obj["ok"], call.obj["touched"]), (30, None, True))
-        self.assertEqual(call.obj["lock"], NO_LOCK, "放锁没确认：不能报 held=false")
-        self.assertIsNone(call.check("lock_release"))
-        self.assertEqual((call.obj["live_sha"], call.obj["record"]["result"]), (self.fx.D, "deployed"))
-
-    def test_two_deploys_past_precheck_only_one_gets_the_lock(self):
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        loser = calls["deploy 抢锁：乙（目标 D）预检通过，停在加锁前"]
-        winner = calls["deploy 抢锁：甲（目标 D）加完锁停住"]
-        self.assertEqual((loser.exit_code, loser.check("lock"), loser.changed), (10, False, False))
-        self.assertRegex(loser.obj["lock"]["holder"], rf"^fake-deploy pid \d+$")
-        self.assertEqual((winner.exit_code, winner.obj["live_sha"]), (0, self.fx.D))
-
-    def test_failed_readback_leaves_an_unknown_record_and_frees_the_lock(self):
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        call, after = calls["deploy：切完版本后回读那一次失败"], calls["deploy：回读失败后再读 status"]
-        self.assertEqual((call.exit_code, call.obj["touched"], call.obj["record"]["result"]), (30, True, "unknown"))
-        self.assertEqual(call.obj["lock"], {"held": False, "holder": None, "since": None})
-        self.assertEqual((after.obj["live_sha"], after.obj["record"]["result"], after.obj["lock"]["held"]),
-                         (self.fx.D, "unknown", False))
-
-    def test_moved_migration_file_is_still_a_migration(self):
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        for name in ("plan：迁移文件被挪出了迁移目录", "deploy：迁移文件被挪出了迁移目录",
-                     "has_migrations：迁移文件被挪出了迁移目录", "plan：已有的迁移文件被改了内容",
-                     "deploy：已有的迁移文件被改了内容", "has_migrations：已有的迁移文件被改了内容"):
+    def test_broken_record_scenarios_keep_the_version_and_the_lock_holder(self):
+        # 第三轮审查第 4 项：只是最近一条部署记录坏了，读成了的线上版本和持锁人照常报
+        names = [c.scenario for c in self.results[COMPLIANT].calls
+                 if c.scenario.startswith("status：部署记录") and c.scenario.endswith("线上版本和锁读得到")]
+        self.assertGreaterEqual(len(names), 7)
+        for name in names:
             with self.subTest(name):
-                self.assertEqual((calls[name].exit_code, calls[name].check("migrations")), (10, False))
+                call = self.scenario(name)
+                self.assertEqual((call.exit_code, call.obj["ok"], call.obj["record"]), (30, None, None))
+                self.assertEqual(call.obj["live_sha"], self.fx.L)
+                self.assertEqual(call.obj["lock"], {"held": True, **dc.OTHER_LOCK})
 
-    def test_lock_is_really_held_while_a_deploy_is_running(self):
-        calls = {c.scenario: c for c in self.results[COMPLIANT].calls}
-        holder = calls["deploy 占锁：甲（目标 D）加完锁停住"]
-        blocked = calls["deploy 占锁：甲占着锁时乙 deploy"]
-        self.assertEqual((blocked.exit_code, blocked.obj["lock"]["held"], blocked.changed), (10, True, False))
-        self.assertRegex(blocked.obj["lock"]["holder"], r"^fake-deploy pid \d+$")
-        self.assertEqual((holder.exit_code, holder.obj["live_sha"]), (0, self.fx.D))
+    def test_other_partial_reads_keep_what_was_read(self):
+        record = {"sha": self.fx.A, "result": "deployed", "at": dc.RECORD_AT}
+        call = self.scenario("status：live_sha 读不出，锁和部署记录读得到")
+        self.assertEqual((call.exit_code, call.obj["live_sha"]), (30, None))
+        self.assertEqual((call.obj["lock"], call.obj["record"]), ({"held": True, **dc.OTHER_LOCK}, record))
+        call = self.scenario("status：lock 文件是乱码，线上版本和部署记录读得到")
+        self.assertEqual((call.exit_code, call.obj["lock"]["held"]), (30, None))
+        self.assertEqual((call.obj["live_sha"], call.obj["record"]), (self.fx.L, record))
+        call = self.scenario("plan：live_sha 读不出，锁被别人占着")
+        self.assertEqual((call.exit_code, call.obj["live_sha"]), (30, None))
+        self.assertEqual(call.obj["lock"], {"held": True, **dc.OTHER_LOCK})
+        call = self.scenario("plan：lock 文件是乱码")
+        self.assertEqual((call.exit_code, call.obj["lock"]["held"], call.obj["live_sha"]), (30, None, self.fx.L))
+
+    def test_status_reports_the_last_record_whatever_its_result(self):
+        for result in ("deployed", "failed", "unknown"):
+            with self.subTest(result):
+                call = self.scenario(f"status：最近一条部署记录是 {result}")
+                self.assertEqual((call.exit_code, call.obj["record"]["result"]), (0, result))
+
+    def test_moved_or_edited_migration_file_is_still_a_migration(self):
+        for name in ("plan：区间里的迁移文件是中文名", "plan：迁移文件被挪出了迁移目录", "plan：已有的迁移文件被改了内容"):
+            with self.subTest(name):
+                call = self.scenario(name)
+                self.assertEqual((call.exit_code, call.check("migrations")), (10, False))
 
     def test_bad_fakes_cover_the_rules_that_matter(self):
         rules = {rule_of(p) for p in bad_fakes()}
         self.assertEqual(rules, {
-            "handshake", "last-line-json", "fields", "exit-ok-touched", "verify", "untouched", "unknown-on-fault",
-            "deadline", "descendant", "default-branch", "migrations", "lock", "stale-precheck", "deploy-effect",
-            "deploy-failure", "usage",
+            "handshake", "last-line-json", "fields", "exit-code", "exit-ok-touched", "status", "plan", "untouched",
+            "unknown-on-fault", "partial-read", "deadline", "descendant", "default-branch", "migrations", "lock", "usage",
         })
         for path in bad_fakes():
             self.assertTrue(path.stat().st_mode & stat.S_IXUSR, f"{path.name} 要有可执行位")
 
     def test_non_ascii_migration_path_is_still_a_migration(self):
-        checker = dc.Checker(COMPLIANT, ROOT, deadline=20, migration_path="migrations/新增.sql",
-                             groups=("plan", "deploy", "has_migrations"))
+        checker = dc.Checker(COMPLIANT, ROOT, deadline=20, migration_path="migrations/新增.sql", groups=("plan",))
         checker.run()
         self.assertEqual([str(f) for f in checker.failures], [])
 
@@ -871,7 +815,9 @@ for _path in bad_fakes():
 
 
 class CompliantFakeTest(unittest.TestCase):
-    """合规假实现自己的异常读取和记录：契约测试从外面注入不了的几种，在进程里直接造。"""
+    """合规假实现（只读部分）自己的行为，在进程里直接调。"""
+
+    LOCK = {"holder": "runner-7", "since": "2026-12-17T08:00:00Z"}
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -885,87 +831,105 @@ class CompliantFakeTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_fake(self, fake, *argv: str) -> tuple:
-        """返回 (退出码, 输出对象, 调用方判读)。输出必须过全部三层校验。"""
+    def run_fake(self, *argv: str) -> tuple:
+        """返回 (退出码, 输出对象, 调用方判读)。输出必须过全部三层校验，而且假生产不能被改。"""
+        before = dc.snapshot(self.prod)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = fake.main(list(argv))
+            code = compliant.FakeDeploy().main(list(argv))
         stdout = out.getvalue().encode()
         obj, err = dc.parse_last_line(stdout)
         self.assertEqual(err, "")
         problems = dc.shape_problems(obj) or dc.consistency_problems(obj, code) or dc.op_problems(obj, code)
         self.assertEqual(problems, [], "合规假实现的输出自己要合规")
+        self.assertEqual(dc.snapshot(self.prod), before, "这份假实现从不往假生产里写")
         return code, obj, dc.judge(code, stdout)[0]
 
-    def log(self) -> list:
-        path = self.prod / "deploys.log"
-        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
-
-    def failing_after(self, reads: int, *, records: bool = True):
-        """第 reads 次读 live_sha 之后，再读就超时；records=False 时部署记录也写不进去。"""
-        class Flaky(compliant.FakeDeploy):
-            seen = 0
-
-            def read_live(self):
-                self.seen += 1
-                if self.seen > reads:
-                    raise compliant.ProdError("读生产超时")
-                return super().read_live()
-
-            def write_record(self, target, result):
-                if not records:
-                    raise compliant.ProdError("写不进 deploys.log")
-                return super().write_record(target, result)
-
-        return Flaky()
+    def oks(self, obj: dict) -> dict:
+        return {c["name"]: c["ok"] for c in obj["checks"]}
 
     def test_unrecognisable_last_record_makes_status_unknown(self):
         for junk in ('{"sha":"not-a-sha","result":"invalid","at":null}', '{"sha":"' + SHA_A + '","result":"deployed"}',
-                     "not json", '{"sha":"' + SHA_A + '","result":"deployed","at":"昨天"}',
+                     "not json", "", "[]", '"deployed"', '{"sha":"' + SHA_A + '","result":["deployed"],"at":"' + TIME + '"}',
+                     '{"sha":"' + SHA_A + '","result":"deployed","at":"昨天"}',
                      '{"sha":"' + SHA_A + '","result":"deployed","at":"2026-02-31T12:00:00Z"}'):
             with self.subTest(junk):
-                (self.prod / "deploys.log").write_text(junk + "\n")
-                code, obj, verdict = self.run_fake(compliant.FakeDeploy(), "status")
+                (self.prod / "record").write_text(junk + "\n")
+                code, obj, verdict = self.run_fake("status")
                 self.assertEqual((code, obj["ok"], obj["record"], verdict), (30, None, None, "unknown"))
+                self.assertEqual(obj["live_sha"], self.fx.L)
 
-    def test_read_timeout_after_the_switch_leaves_an_unknown_record(self):
-        # 预检读一次、锁内重读一次，第三次（切换后回读）超时：线上已经换了，结果未知，要留 unknown 记录
-        code, obj, verdict = self.run_fake(self.failing_after(2), "deploy", self.fx.D)
-        self.assertEqual((code, obj["ok"], obj["touched"], verdict), (30, None, True, "unknown"))
-        self.assertEqual((obj["record"]["sha"], obj["record"]["result"]), (self.fx.D, "unknown"))
-        self.assertEqual([(r["sha"], r["result"]) for r in self.log()], [(self.fx.D, "unknown")])
-        self.assertEqual((self.prod / "live_sha").read_text().strip(), self.fx.D)
-
-    def test_read_timeout_after_the_switch_with_unwritable_record_says_so(self):
-        code, obj, verdict = self.run_fake(self.failing_after(2, records=False), "deploy", self.fx.D)
-        self.assertEqual((code, obj["ok"], obj["touched"], obj["record"], verdict), (30, None, True, None, "unknown"))
-        self.assertIn(("record", None), [(c["name"], c["ok"]) for c in obj["checks"]])
-        self.assertEqual(self.log(), [])
-
-    def test_failed_switch_followed_by_a_read_timeout_is_unknown_not_failed(self):
-        with mock.patch.dict(os.environ, {"DEPLOY_CONTRACT_FAULT": "write_fail"}):
-            code, obj, verdict = self.run_fake(self.failing_after(2), "deploy", self.fx.D)
-        self.assertEqual((code, obj["ok"], obj["touched"], verdict), (30, None, True, "unknown"))
-        oks = {c["name"]: c["ok"] for c in obj["checks"]}
-        self.assertIs(oks["switch"], False, "那一步明确失败了，照实写")
-        self.assertIsNone(oks["read_production"], "回头读不出线上，整体是未知")
-        self.assertEqual([(r["sha"], r["result"]) for r in self.log()], [(self.fx.D, "unknown")])
-
-    def test_failed_switch_is_recorded_as_failed(self):
-        with mock.patch.dict(os.environ, {"DEPLOY_CONTRACT_FAULT": "write_fail"}):
-            code, obj, verdict = self.run_fake(compliant.FakeDeploy(), "deploy", self.fx.D)
-        self.assertEqual((code, obj["ok"], obj["touched"], obj["live_sha"], verdict),
-                         (20, False, True, self.fx.L, "failed"))
-        self.assertEqual([(r["sha"], r["result"]) for r in self.log()], [(self.fx.D, "failed")])
+    def test_status_reports_version_lock_and_record(self):
+        record = {"sha": self.fx.A, "result": "failed", "at": TIME}
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        (self.prod / "record").write_text(json.dumps(record))
+        code, obj, verdict = self.run_fake("status")
+        self.assertEqual((code, verdict), (0, "ok"))
+        self.assertEqual((obj["live_sha"], obj["lock"], obj["record"]), (self.fx.L, {"held": True, **self.LOCK}, record))
 
     def test_refuses_to_run_without_an_entry(self):
         with mock.patch.dict(os.environ):
             del os.environ["DEPLOY_CONTRACT_PROD"]
-            for argv in (["status"], ["deploy", self.fx.D], []):
+            for argv in (["status"], ["plan", self.fx.D], []):
                 with self.subTest(argv=argv):
-                    code, obj, verdict = self.run_fake(compliant.FakeDeploy(), *argv)
+                    code, obj, verdict = self.run_fake(*argv)
                     self.assertEqual((code, verdict), (2, "usage"))
-        self.assertEqual(sorted(p.name for p in self.prod.iterdir()), ["live_sha"])
+
+    def test_write_subcommands_are_not_implemented_here(self):
+        # 写路径的参考实现和它的契约测试一起做（LES-157）；这里一律按用法错拒绝，什么都不读、不写
+        for argv in (["deploy", self.fx.D], ["verify", "immediate", self.fx.L], ["has_migrations", self.fx.L, self.fx.D],
+                     ["rollback", self.fx.A]):
+            with self.subTest(argv=argv):
+                code, obj, verdict = self.run_fake(*argv)
+                self.assertEqual((code, verdict, obj["op"], obj["touched"]), (2, "usage", None, False))
+        self.assertEqual(compliant.OPS, ("status", "plan"))
+        for name in ("op_deploy", "op_verify", "op_has_migrations", "write_live", "acquire_lock", "write_record"):
+            self.assertFalse(hasattr(compliant.FakeDeploy, name), name)
+
+    def test_unexpected_errors_still_end_with_a_contract_result(self):
+        # 没料到的错（不是读生产失败那一类）也不能光秃秃地崩掉：照样给最后一行 JSON，按未知报
+        def boom(*_):
+            raise RuntimeError("没料到的错")
+
+        for argv, method in ((["status"], "read_live"), (["status"], "read_record"), (["plan", self.fx.D], "read_lock"),
+                             (["plan", self.fx.D], "prechecks")):
+            with self.subTest(argv=argv[0], method=method), mock.patch.object(compliant.FakeDeploy, method, boom):
+                code, obj, verdict = self.run_fake(*argv)
+                self.assertEqual((code, obj["ok"], obj["touched"], verdict), (30, None, False, "unknown"))
+
+    def test_bad_test_environment_is_a_usage_error_not_a_crash(self):
+        for value in ("abc", "", "0", "-3", "nan"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"DEPLOY_CONTRACT_DEADLINE_S": value}):
+                code, obj, verdict = self.run_fake("status")
+                self.assertEqual((code, verdict), (2, "usage"))
+
+    def test_unreachable_production_never_reports_a_free_lock(self):
+        # 假生产目录都不存在（相当于主机连不上）：lock 文件「不在」不能当成「锁空着」
+        missing = Path(self._tmp.name) / "no-such-prod"
+        with mock.patch.dict(os.environ, {"DEPLOY_CONTRACT_PROD": str(missing)}):
+            for argv in (["status"], ["plan", self.fx.D]):
+                with self.subTest(argv=argv[0]):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                        code = compliant.FakeDeploy().main(argv)
+                    obj, _ = dc.parse_last_line(out.getvalue().encode())
+                    self.assertEqual((code, obj["live_sha"], obj["lock"]), (30, None, NO_LOCK))
+                    self.assertEqual(dc.judge(code, out.getvalue().encode())[0], "unknown")
+        self.assertFalse(missing.exists())
+
+    def test_files_that_are_directories_are_unreadable_not_a_crash(self):
+        for name in ("live_sha", "lock", "record"):
+            with self.subTest(name):
+                path = self.prod / name
+                saved = path.read_bytes() if path.exists() else None
+                if saved is not None:
+                    path.unlink()
+                path.mkdir()
+                code, obj, verdict = self.run_fake("status")
+                self.assertEqual((code, verdict), (30, "unknown"))
+                path.rmdir()
+                if saved is not None:
+                    path.write_bytes(saved)
 
     def test_migrations_are_matched_by_directory(self):
         fake = compliant.FakeDeploy()
@@ -980,121 +944,204 @@ class CompliantFakeTest(unittest.TestCase):
 
     def test_lock_with_a_time_that_does_not_exist_is_unreadable(self):
         (self.prod / "lock").write_text('{"holder":"x","since":"2026-02-31T12:00:00Z"}')
-        code, obj, verdict = self.run_fake(compliant.FakeDeploy(), "status")
-        self.assertEqual((code, obj["lock"]["held"], verdict), (30, None, "unknown"))
+        code, obj, verdict = self.run_fake("status")
+        self.assertEqual((code, obj["lock"]["held"], obj["live_sha"], verdict), (30, None, self.fx.L, "unknown"))
 
-    def test_same_version_plan_is_refused_like_deploy(self):
-        for op in ("plan", "deploy"):
-            with self.subTest(op):
-                code, obj, verdict = self.run_fake(compliant.FakeDeploy(), op, self.fx.L)
-                self.assertEqual((code, verdict), (10, "refused"))
-                self.assertIn(("descendant", False), [(c["name"], c["ok"]) for c in obj["checks"]])
+    def test_same_version_plan_is_refused(self):
+        code, obj, verdict = self.run_fake("plan", self.fx.L)
+        self.assertEqual((code, verdict), (10, "refused"))
+        self.assertIs(self.oks(obj)["descendant"], False)
 
     def test_unknown_results_still_report_what_was_read(self):
-        code, obj, _ = self.run_fake(compliant.FakeDeploy(), "plan", self.fx.missing)
+        code, obj, _ = self.run_fake("plan", self.fx.missing)
         self.assertEqual((code, obj["live_sha"], obj["lock"]["held"]), (30, self.fx.L, False))
 
     def test_usage_errors_carry_no_values(self):
-        for argv in (["has_migrations", self.fx.L], ["plan"], ["deploy", "main"], ["verify", "x", self.fx.L], ["nope"], []):
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        for argv in (["plan"], ["plan", "main"], ["plan", self.fx.D[:7]], ["status", "x"], ["nope"], []):
             with self.subTest(argv=argv):
-                code, obj, verdict = self.run_fake(compliant.FakeDeploy(), *argv)
+                code, obj, verdict = self.run_fake(*argv)
                 self.assertEqual((code, verdict), (2, "usage"))
                 self.assertNotIn("base_sha", obj)
                 self.assertEqual([obj[k] for k in ("live_sha", "target_sha", "phase", "record")], [None] * 4)
                 self.assertEqual(obj["lock"], NO_LOCK)
 
-    def flaky(self, fail_on):
-        """transport 第 n 次被调用时（n 从 1 起）由 fail_on(n) 决定要不要失败。"""
-        class Flaky(compliant.FakeDeploy):
-            calls = 0
+    def test_every_single_read_failing_keeps_the_other_values(self):
+        """status 要读三样、plan 要读两样：让其中任意一样、任意两样读失败，剩下读成了的都照常报。"""
+        record = {"sha": self.fx.A, "result": "deployed", "at": TIME}
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        (self.prod / "record").write_text(json.dumps(record))
+        want = {"live_sha": self.fx.L, "lock": {"held": True, **self.LOCK}, "record": record}
+        readers = {"live_sha": "read_live", "lock": "read_lock", "record": "read_record"}
 
-            def transport(self):
-                self.calls += 1
-                if fail_on(self.calls):
-                    raise compliant.ProdError(f"第 {self.calls} 次碰生产失败")
-                super().transport()
+        def boom(*_):
+            raise compliant.ProdError("这一样读不出")
 
-        return Flaky()
+        for argv, fields in ((["status"], ("live_sha", "lock", "record")), (["plan", self.fx.D], ("live_sha", "lock"))):
+            for mask in range(1, 2 ** len(fields)):
+                broken = [f for i, f in enumerate(fields) if mask >> i & 1]
+                with self.subTest(argv=argv[0], broken=broken), contextlib.ExitStack() as stack:
+                    for name in broken:
+                        stack.enter_context(mock.patch.object(compliant.FakeDeploy, readers[name], boom))
+                    code, obj, verdict = self.run_fake(*argv)
+                    self.assertEqual((code, obj["ok"], verdict), (30, None, "unknown"))
+                    for name in fields:
+                        if name in broken:
+                            self.assertEqual(obj[name], NO_LOCK if name == "lock" else None)
+                        else:
+                            self.assertEqual(obj[name], want[name], f"{name} 读成了，要照常报")
 
-    def check_report_matches_production(self, code: int, obj: dict, before: dict, target: str) -> None:
-        """不管在哪一步出的错：报的和假生产里实际的要对得上。"""
-        live = (self.prod / "live_sha").read_text().strip()
-        lock_exists = (self.prod / "lock").exists()
-        if obj["touched"] is False:
-            self.assertEqual(dc.snapshot(self.prod), before, "说没动生产，假生产就得和之前一模一样")
-        if obj["lock"]["held"] is False:
-            self.assertFalse(lock_exists, "报 held=false，锁就得真的不在了")
-        if lock_exists:
-            self.assertIsNone(obj["lock"]["held"], "锁还留在生产上：只能说不知道")
-            self.assertIsNone(obj["ok"])
-        if obj["live_sha"] is not None:
-            self.assertEqual(obj["live_sha"], live, "报的线上版本要是假生产里现在的")
-        if code == 0:
-            self.assertEqual((live, lock_exists), (target, False))
-            self.assertEqual([(r["sha"], r["result"]) for r in self.log()], [(target, "deployed")])
-        if live == target:
-            self.assertIsNot(obj["touched"], False)
-        if obj["record"] is not None:
-            self.assertEqual(self.log()[-1], obj["record"], "报的记录就是写进去的那条")
 
-    def reset_prod(self) -> dict:
-        for path in self.prod.iterdir():
-            path.unlink()
+class PartialReadTest(unittest.TestCase):
+    """一次读失败不影响别的字段：整体是未知（30），但读成了的线上版本、锁照常报出来，不能因为另一样没读成就一起抹掉。"""
+
+    LOCK = {"holder": "runner-7", "since": "2026-12-17T08:00:00Z"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fx = dc.Fixture(Path(self._tmp.name) / "fixture")
+        self.prod = Path(self._tmp.name) / "prod"
+        self.prod.mkdir()
         (self.prod / "live_sha").write_text(self.fx.L + "\n")
-        return dc.snapshot(self.prod)
+        env = {"DEPLOY_CONTRACT_PROD": str(self.prod), "DEPLOY_CONTRACT_REPO": str(self.fx.repo)}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def test_connection_lost_at_every_step_of_a_deploy(self):
-        clean = self.flaky(lambda n: False)
-        self.run_fake(clean, "deploy", self.fx.D)
-        steps = clean.calls
-        self.assertGreaterEqual(steps, 8, "一次部署要碰生产的次数")
-        for k in range(1, steps + 1):
-            with self.subTest(lost_from_step=k):
-                before = self.reset_prod()
-                code, obj, verdict = self.run_fake(self.flaky(lambda n, k=k: n >= k), "deploy", self.fx.D)
-                self.assertEqual((code, verdict), (30, "unknown"), "从哪一步断的都不能报成功、拒绝或失败")
-                self.check_report_matches_production(code, obj, before, self.fx.D)
+    def run_fake(self, *argv: str) -> tuple:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = compliant.FakeDeploy().main(list(argv))
+        stdout = out.getvalue().encode()
+        obj, err = dc.parse_last_line(stdout)
+        self.assertEqual(err, "")
+        problems = dc.shape_problems(obj) or dc.consistency_problems(obj, code) or dc.op_problems(obj, code)
+        self.assertEqual(problems, [], "合规假实现的输出自己要合规")
+        self.assertEqual(dc.judge(code, stdout)[0], "unknown")
+        return code, obj
 
-    def test_one_failed_access_at_every_step_of_a_deploy(self):
-        clean = self.flaky(lambda n: False)
-        self.run_fake(clean, "deploy", self.fx.D)
-        for k in range(1, clean.calls + 1):
-            with self.subTest(failed_step=k):
-                before = self.reset_prod()
-                code, obj, verdict = self.run_fake(self.flaky(lambda n, k=k: n == k), "deploy", self.fx.D)
-                self.assertEqual((code, verdict), (30, "unknown"), "有一次该读该写的没成，就不能下结论")
-                self.check_report_matches_production(code, obj, before, self.fx.D)
+    def oks(self, obj: dict) -> dict:
+        return {c["name"]: c["ok"] for c in obj["checks"]}
 
-    def test_connection_lost_at_every_step_of_a_failing_deploy(self):
-        with mock.patch.dict(os.environ, {"DEPLOY_CONTRACT_FAULT": "write_fail"}):
-            clean = self.flaky(lambda n: False)
-            code, obj, verdict = self.run_fake(clean, "deploy", self.fx.D)
-            self.assertEqual((code, verdict, obj["lock"]["held"]), (20, "failed", False))
-            for k in range(1, clean.calls + 1):
-                with self.subTest(lost_from_step=k):
-                    before = self.reset_prod()
-                    code, obj, verdict = self.run_fake(self.flaky(lambda n, k=k: n >= k), "deploy", self.fx.D)
-                    self.assertEqual((code, verdict), (30, "unknown"))
-                    self.check_report_matches_production(code, obj, before, self.fx.D)
+    def test_status_with_a_broken_record_still_reports_version_and_lock(self):
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        (self.prod / "record").write_text("not JSON\n")
+        code, obj = self.run_fake("status")
+        self.assertEqual((code, obj["ok"], obj["record"]), (30, None, None))
+        self.assertEqual(obj["live_sha"], self.fx.L, "线上版本读成了，照常报")
+        self.assertEqual(obj["lock"], {"held": True, **self.LOCK}, "锁读成了，照常报")
 
-    def test_refusal_inside_the_lock_with_unconfirmed_release(self):
-        # 预检时线上是 L，拿到锁后发现变成了 M；拒绝之后放锁又没成：不能说「没动生产」，也不能说锁放了
-        class Moved(compliant.FakeDeploy):
-            def acquire_lock(inner):
-                got = super().acquire_lock()
-                (self.prod / "live_sha").write_text(self.fx.M + "\n")
-                return got
+    def test_status_with_a_broken_lock_still_reports_version_and_record(self):
+        record = {"sha": self.fx.A, "result": "deployed", "at": "2026-12-16T01:02:03Z"}
+        (self.prod / "lock").write_bytes(b"\x00\xff not json\n")
+        (self.prod / "record").write_text(json.dumps(record) + "\n")
+        code, obj = self.run_fake("status")
+        self.assertEqual((code, obj["lock"]["held"]), (30, None))
+        self.assertEqual((obj["live_sha"], obj["record"]), (self.fx.L, record))
 
-            def release_lock(inner):
-                return False
+    def test_status_with_an_unreadable_version_still_reports_the_lock(self):
+        (self.prod / "live_sha").write_text("unknown\n")
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        code, obj = self.run_fake("status")
+        self.assertEqual((code, obj["live_sha"]), (30, None))
+        self.assertEqual(obj["lock"], {"held": True, **self.LOCK})
 
-        code, obj, verdict = self.run_fake(Moved(), "deploy", self.fx.D)
-        self.assertEqual((code, obj["ok"], obj["touched"], obj["lock"], verdict), (30, None, None, NO_LOCK, "unknown"))
-        oks = {c["name"]: c["ok"] for c in obj["checks"]}
-        self.assertEqual((oks["live_unchanged"], oks["lock_release"]), (False, None))
-        self.assertTrue((self.prod / "lock").exists())
-        self.assertEqual((self.prod / "live_sha").read_text().strip(), self.fx.M)
-        self.assertFalse((self.prod / "staging").exists(), "被拒的部署什么都不写")
+    def test_plan_with_a_broken_lock_still_reports_version_and_decides_the_git_checks(self):
+        (self.prod / "lock").write_bytes(b"\x00\xff not json\n")
+        code, obj = self.run_fake("plan", self.fx.D)
+        self.assertEqual((code, obj["live_sha"], obj["lock"]["held"]), (30, self.fx.L, None))
+        oks = self.oks(obj)
+        self.assertEqual((oks["descendant"], oks["default_branch"], oks["migrations"], oks["lock"]),
+                         (True, True, True, None), "git 判得出的照常判，只有锁那一项是 null")
+
+    def test_plan_with_an_unreadable_version_still_reports_the_lock(self):
+        (self.prod / "live_sha").write_text("")
+        (self.prod / "lock").write_text(json.dumps(self.LOCK))
+        code, obj = self.run_fake("plan", self.fx.D)
+        self.assertEqual((code, obj["live_sha"]), (30, None))
+        self.assertEqual(obj["lock"], {"held": True, **self.LOCK})
+        oks = self.oks(obj)
+        self.assertEqual((oks["descendant"], oks["migrations"], oks["lock"]), (None, None, False))
+
+
+class NoWriteCommandsTest(HostedCase):
+    """契约测试只跑 status 和 plan：任何组合下都不会去执行被测命令的 deploy、verify、has_migrations（也没有 rollback）。"""
+
+    ALLOWED = {"status", "plan"}
+
+    def first_args(self, log: Path) -> list:
+        return [(l.split() or [""])[0] for l in logged(log)]
+
+    def test_no_combination_of_groups_ever_runs_a_write_or_unlisted_subcommand(self):
+        fx = dc.Fixture(self.tmp / "fixture")
+        body = f'exec "{COMPLIANT}" "$@"\n'
+        groups = dc.GROUPS
+        combos = [tuple(g for i, g in enumerate(groups) if mask >> i & 1) for mask in range(1, 2 ** len(groups))]
+        self.assertEqual(len(combos), 7)
+        total = 0
+        for combo in combos:
+            with self.subTest(groups=combo):
+                command, log = recorder(self.tmp, body)
+                log.unlink(missing_ok=True)
+                checker = dc.Checker(command, self.tmp, deadline=8, groups=combo, fixture=fx)
+                checker.run()
+                self.assertEqual([str(f) for f in checker.failures], [])
+                ran = self.first_args(log)
+                total += len(ran)
+                self.assertGreater(len(ran), 2)
+                self.assertEqual(len(ran), len(checker.calls), "日志里的调用数和契约测试自己记的对得上")
+                self.assertEqual(set(ran) - self.ALLOWED, set(), "只许出现 status 和 plan")
+                for name in ("deploy", "verify", "has_migrations", "rollback"):
+                    self.assertNotIn(name, " ".join(logged(log)).split())
+        self.assertGreater(total, 150)
+
+    def test_groups_are_read_only(self):
+        self.assertEqual(set(dc.GROUPS), {"status", "plan", "usage"})
+        self.assertEqual(dc.RUN_OPS, ("status", "plan"))
+        for name in ("deploy", "verify", "has_migrations", "rollback"):
+            with self.subTest(name):
+                command, log = recorder(self.tmp, "exit 0\n")
+                log.unlink(missing_ok=True)
+                with self.assertRaises(dc.SetupError):
+                    dc.Checker(command, self.tmp, groups=("status", name)).run()
+                self.assertEqual(logged(log), [], "测试组写错时一条命令都不发")
+
+    def test_checker_refuses_to_start_anything_but_status_and_plan(self):
+        # 写死在起进程的那一处：就算以后有人加了场景，也发不出别的子命令
+        command, log = recorder(self.tmp, "exit 0\n")
+        checker = dc.Checker(command, self.tmp, deadline=5, fixture=dc.Fixture(self.tmp / "fixture"))
+        checker._tmp = self.tmp
+        checker._home = self.tmp
+        for args in (["deploy", "a" * 40], ["verify", "immediate", "a" * 40], ["has_migrations", "a" * 40, "b" * 40],
+                     ["rollback", "a" * 40], ["frobnicate"], ["--help"], []):
+            with self.subTest(args=args), self.assertRaises(AssertionError):
+                checker._call("不该发出去的调用", args)
+        self.assertEqual(logged(log), [])
+        self.assertEqual(checker.calls, [])
+        checker._call("可以发的调用", ["status"])
+        self.assertEqual(logged(log), ["status"])
+
+    def test_the_only_place_that_starts_a_process_is_guarded(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        checker = source[source.index("class Checker:"):source.index("# ---------------------------------------------------------------------------- 命令行")]
+        self.assertEqual(checker.count("subprocess.Popen("), 1, "Checker 里只有 _call 一处起进程")
+        for other in ("subprocess.run", "subprocess.call", "subprocess.check_", "os.system", "os.exec", "os.spawn",
+                      "os.popen"):
+            self.assertNotIn(other, checker)
+        self.assertLess(checker.index("args[0] not in RUN_OPS"), checker.index("subprocess.Popen("))
+        after_checker = source[source.index("# ---------------------------------------------------------------------------- 命令行"):]
+        self.assertNotIn("subprocess", after_checker)
+        for name in ("deploy", "verify", "has_migrations", "rollback"):
+            self.assertNotRegex(checker, rf'\[\s*"{name}"', f"场景里不能出现 {name} 调用")
+
+    def test_a_command_that_is_not_wired_only_ever_sees_status(self):
+        for body in ("exit 0\n", "exit 2\n", "echo '{}'\nexit 30\n"):
+            with self.subTest(body=body):
+                command, log = recorder(self.tmp, body)
+                log.unlink(missing_ok=True)
+                dc.Checker(command, self.tmp, deadline=5).run()
+                self.assertEqual(set(self.first_args(log)), {"status"})
 
 
 class HarnessTest(HostedCase):
@@ -1151,6 +1198,24 @@ class HarnessTest(HostedCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_repeated_timeouts_stop_the_run(self):
+        # 握手那两次照常，之后每次调用都挂住：超时满三次就不往下跑了
+        count = self.tmp / "count"
+        body = (f'echo x >> "{count}"\nif [ "$(wc -l < "{count}")" -le 2 ]; then exec "{COMPLIANT}" "$@"; fi\n'
+                'sleep 300\n')
+        checker = dc.Checker(self.script("hangs", body), self.tmp, deadline=1)
+        checker.run()
+        timeouts = [c for c in checker.calls if c.timed_out]
+        self.assertEqual(len(timeouts), dc.MAX_DEADLINE_HITS)
+        self.assertIs(checker.calls[-1], timeouts[-1], "第三次超时之后不再往下跑")
+        self.assertEqual({f.rule for f in checker.failures}, {"deadline"})
+
+    def test_a_checker_can_be_run_twice(self):
+        checker = dc.Checker(COMPLIANT, self.tmp, deadline=20, groups=("usage",))
+        for _ in range(2):
+            self.assertEqual([str(f) for f in checker.run()], [])
+            self.assertEqual(len(checker.calls), 9)
+
     def test_garbage_output_from_the_command_is_red(self):
         garbage = self.script("garbage", "printf '\\377\\376 not json\\n'\nexit 0\n")
         checker = dc.Checker(garbage, self.tmp, deadline=10)
@@ -1166,13 +1231,13 @@ class CliTest(unittest.TestCase):
 
     def test_run_exits_zero_for_the_compliant_fake(self):
         p = self.run_cli("run", "--command", "compliant.py", "--cwd", "tests/deploy_contract_fakes", "--groups",
-                         "status verify", "--op-timeout", "20")
+                         "status usage", "--op-timeout", "20")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("全部通过", p.stdout)
 
     def test_run_exits_one_and_names_the_rule_for_a_bad_fake(self):
         p = self.run_cli("run", "--command", "tests/deploy_contract_fakes/bad_no_migration_check.py", "--groups",
-                         "plan,has_migrations", "--op-timeout", "20")
+                         "plan,usage", "--op-timeout", "20")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("[migrations]", p.stdout)
 
@@ -1190,6 +1255,7 @@ class CliTest(unittest.TestCase):
             "命令没有可执行位": ["--command", "README.md"],
             "命令相对的是 --cwd，不是当前目录": ["--command", "compliant.py"],
             "不认识的测试组": ["--command", "tests/deploy_contract_fakes/compliant.py", "--groups", "status rollback"],
+            "写路径的组（本契约测试不跑）": ["--command", "tests/deploy_contract_fakes/compliant.py", "--groups", "status deploy"],
             "一个组都没选": ["--command", "tests/deploy_contract_fakes/compliant.py", "--groups", " "],
             "迁移路径跑出仓外": ["--command", "tests/deploy_contract_fakes/compliant.py", "--migration-path", "../x"],
             "期限不是正数": ["--command", "tests/deploy_contract_fakes/compliant.py", "--op-timeout", "0"],
@@ -1271,13 +1337,13 @@ class WiringTest(unittest.TestCase):
 
     def test_step_passes_groups_migration_path_and_timeout(self):
         fake = {"command": "tests/deploy_contract_fakes/compliant.py"}
-        p = self.run_step(**fake, groups="verify")
+        p = self.run_step(**fake, groups="usage")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("测试组 verify。", p.stdout)
+        self.assertIn("测试组 usage。", p.stdout)
         self.assertNotIn("plan：", p.stdout)
         p = self.run_step(**fake, groups="no-such-group")
         self.assertEqual(p.returncode, 2, "groups 没传进去的话会按默认值全跑、退出 0")
-        p = self.run_step(**fake, groups="has_migrations", **{"migration-path": "../outside.sql"})
+        p = self.run_step(**fake, groups="plan", **{"migration-path": "../outside.sql"})
         self.assertEqual(p.returncode, 2, "migration-path 没传进去的话会用默认路径、退出 0")
         p = self.run_step(**fake, groups="status", **{"op-timeout": "0"})
         self.assertEqual(p.returncode, 2, "op-timeout 没传进去的话会用默认期限、退出 0")

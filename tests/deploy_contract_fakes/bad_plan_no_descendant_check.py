@@ -9,15 +9,9 @@ RULE = "descendant"
 
 
 class Bad(FakeDeploy):
-    planning = False
-
-    def op_plan(self, target):
-        self.planning = True
-        return super().op_plan(target)
-
     def prechecks(self, live, lock, target):
         checks = super().prechecks(live, lock, target)
-        if self.planning and checks[0]["ok"] is False:
+        if checks[0]["ok"] is False:
             checks[0] = check("descendant", True, "不是后代也放行")
         return checks
 
