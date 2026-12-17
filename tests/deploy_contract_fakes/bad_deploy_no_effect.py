@@ -6,13 +6,15 @@ import sys
 from compliant import FakeDeploy
 
 RULE = "deploy-effect"
-GROUP = "deploy"
 
 
 class Bad(FakeDeploy):
     pretend = None
 
     def write_live(self, target):
+        # 只在最普通的那次部署里装样子：有出错注入或交错场景时照常写，免得把别的规则也带红
+        if self.fault or (self.prod / "hold_waiting").exists():
+            return super().write_live(target)
         self.pretend = target
 
     def read_live(self):

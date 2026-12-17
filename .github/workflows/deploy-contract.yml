@@ -1,17 +1,22 @@
 # deploy/v1 部署契约测试（md5labs 各仓共用的可复用工作流）。
 # 各仓的部署脚本统一成 deploy/v1 契约（全文见同仓 docs/deploy-v1.md）：status / plan / deploy / verify / has_migrations，
 # 最后一行 JSON，统一退出码。本工作流拿调用方给的命令路径，在假生产目录和夹具 git 仓上把各个子命令跑一遍，逐条核契约：
-#   - 最后一行是 JSON，公共字段齐全、类型正确；退出码和 ok、touched 对得上；
+#   - 最后一行是 JSON，字段齐全、类型正确、没有契约之外的字段；退出码和 ok、touched 对得上；各子命令该有的检查项都在；
 #   - 拒绝时（不是线上版本的后代、不在默认分支上、区间里有迁移、锁被占）假生产前后逐字节不变；
+#   - 两次部署交错时一次成功、一次被拒；部署进行中锁真的在；
 #   - 读生产失败、超时、读回来的内容认不出时报未知（退出 30），不当成正常值往下走；
-#   - 部署中途失败报「失败且动过生产」（退出 20），并留下失败记录；没有 rollback 子命令。
+#   - 部署中途失败报「失败且动过生产」（退出 20），并留下失败记录。
 # 判断逻辑在同仓 .github/scripts/deploy_contract.py（只用标准库，测试在 tests/test_deploy_contract.py），
 # 按本工作流自己的提交（job.workflow_sha）取，不读被测仓里的同名文件。
 #
-# 被测命令怎么接假生产：契约测试用环境变量 DEPLOY_CONTRACT_PROD / DEPLOY_CONTRACT_REPO / DEPLOY_CONTRACT_FAULT /
-# DEPLOY_CONTRACT_DEADLINE_S 把假生产目录、夹具仓、出错注入、期限传给它（格式见 docs/deploy-v1.md「契约测试」一节）。
-# 被测命令可以是仓里一层只管接线的薄包装，后代检查、迁移检查、锁、JSON 和退出码必须出自真正的部署脚本。
-# 跑被测命令时 HOME 是空的临时目录，环境变量只留 PATH、语言、TMPDIR 和上面四个；本工作流不读任何 secret，不连生产。
+# 契约测试会真的调被测命令的 deploy，所以：
+#   - 固定跑在 GitHub 托管机上（用完即弃、没有生产凭据），不接受自托管 runner；脚本自己也会核，不是托管机就拒跑；
+#   - 先握手：什么生产入口都不给时 status 必须拒绝运行，再让 status 读回假生产里一次性的随机标记；握手不过，
+#     后面的命令一条都不发；
+#   - 跑被测命令时 HOME 是空的临时目录，环境变量只留 PATH、语言、TMPDIR 和 DEPLOY_CONTRACT_* 四个；本工作流不读任何 secret。
+# 被测命令怎么接假生产（DEPLOY_CONTRACT_PROD / DEPLOY_CONTRACT_REPO / DEPLOY_CONTRACT_FAULT / DEPLOY_CONTRACT_DEADLINE_S）
+# 见 docs/deploy-v1.md「契约测试」一节。被测命令可以是仓里一层只管接线的薄包装，后代检查、迁移检查、锁、JSON 和退出码
+# 必须出自真正的部署脚本。
 #
 # 各仓的调用文件写法（例子见 docs/deploy-v1.md）：
 #   on: pull_request（改到部署脚本时）
@@ -35,10 +40,6 @@ on:
         description: 跑被测命令的目录（相对仓根）
         type: string
         default: "."
-      runs-on:
-        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
-        type: string
-        default: '"ubuntu-latest"'
       groups:
         description: 要跑的测试组，空格隔开（默认全部）
         type: string
@@ -62,7 +63,8 @@ defaults:
 jobs:
   contract:
     name: contract
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # 固定用 GitHub 托管机：契约测试会真的调被测命令的 deploy，不能放到可能有生产凭据的自托管 runner 上
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read

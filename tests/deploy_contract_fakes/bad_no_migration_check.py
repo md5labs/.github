@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""不合规的假实现：区间里有迁移照样放行。"""
+"""不合规的假实现：plan 和 deploy 不看区间里有没有迁移，有迁移照样放行。"""
 
 import sys
 
 from compliant import FakeDeploy, check
 
 RULE = "migrations"
-GROUP = "deploy"
 
 
 class Bad(FakeDeploy):

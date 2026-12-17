@@ -3,15 +3,19 @@
 
 import sys
 
-from compliant import FakeDeploy
+from compliant import FakeDeploy, ProdError
 
 RULE = "untouched"
-GROUP = "deploy"
 
 
 class Bad(FakeDeploy):
     def op_deploy(self, target):
-        (self.prod / "staging").write_text(target + "\n", encoding="utf-8")
+        try:
+            free = not self.read_lock()["held"]
+        except ProdError:
+            free = False
+        if free:
+            (self.prod / "staging").write_text(target + "\n", encoding="utf-8")
         return super().op_deploy(target)
 
 

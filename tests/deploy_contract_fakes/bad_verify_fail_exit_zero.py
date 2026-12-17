@@ -6,7 +6,6 @@ import sys
 from compliant import EXIT_OK, FakeDeploy
 
 RULE = "exit-ok-touched"
-GROUP = "verify"
 
 
 class Bad(FakeDeploy):

@@ -6,7 +6,6 @@ import sys
 from compliant import FakeDeploy, check
 
 RULE = "default-branch"
-GROUP = "plan"
 
 
 class Bad(FakeDeploy):

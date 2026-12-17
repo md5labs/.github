@@ -37,7 +37,8 @@ jobs:
       contents: read
     uses: ./.github/workflows/deploy-contract.yml
     with:
-      command: tests/deploy_contract_fakes/compliant.py
+      working-directory: tests/deploy_contract_fakes
+      command: compliant.py
       op-timeout: 20
 
   deploy-contract-tests:

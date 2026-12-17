@@ -2,7 +2,8 @@
 """deploy/v1 的合规假实现：契约测试拿它自测，各仓接线时也可以照着看。契约全文见 docs/deploy-v1.md。
 
 「生产」是 DEPLOY_CONTRACT_PROD 指的目录，代码仓是 DEPLOY_CONTRACT_REPO 指的夹具仓，DEPLOY_CONTRACT_FAULT 注入出错。
-这份假实现的迁移规则：区间里有路径带 migrations 目录的改动就算有迁移。
+没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
+这份假实现的迁移规则：区间里有文件落在名叫 migrations 的目录下就算有迁移。
 
 同目录的 bad_*.py 各自只改这里的一个方法、违反契约的一条，契约测试必须把它们都判红。
 """
@@ -20,10 +21,12 @@ from pathlib import Path
 CONTRACT = "deploy/v1"
 OPS = ("status", "plan", "deploy", "verify", "has_migrations")
 VERIFY_PHASES = ("immediate",)
+RECORD_RESULTS = ("deployed", "failed", "unknown")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_UNKNOWN = 0, 2, 10, 20, 30
 LOCK_NOT_READ = {"held": None, "holder": None, "since": None}
+LOCK_FREE = {"held": False, "holder": None, "since": None}
 
 
 class ProdError(Exception):
@@ -57,16 +60,23 @@ class FakeDeploy:
     repo_name = "md5labs/deploy-contract-fake"
 
     def __init__(self) -> None:
-        self.prod = Path(os.environ["DEPLOY_CONTRACT_PROD"])
-        self.repo = os.environ["DEPLOY_CONTRACT_REPO"]
+        self.prod = Path(os.environ.get("DEPLOY_CONTRACT_PROD", ""))
+        self.repo = os.environ.get("DEPLOY_CONTRACT_REPO", "")
         self.fault = os.environ.get("DEPLOY_CONTRACT_FAULT", "")
-        deadline = float(os.environ.get("DEPLOY_CONTRACT_DEADLINE_S", "60"))
-        self.read_timeout = min(5.0, max(0.2, deadline / 20))
+        self.deadline = float(os.environ.get("DEPLOY_CONTRACT_DEADLINE_S", "60"))
+        self.read_timeout = min(5.0, max(0.2, self.deadline / 20))
+        self.lost = False
+
+    def has_entry(self) -> bool:
+        """生产入口只从环境变量来。这份假实现只有假生产一个入口。"""
+        return bool(os.environ.get("DEPLOY_CONTRACT_PROD")) and bool(os.environ.get("DEPLOY_CONTRACT_REPO"))
 
     # ---------------------------------------------------------------- 假生产（相当于 ssh 那一层）
 
     def transport(self) -> None:
         """每次碰生产都先过这里。"""
+        if self.lost:
+            raise ProdError("和生产的连接断了")
         if self.fault == "read_fail":
             raise ProdError("连不上生产（假传输退出 255）")
         if self.fault == "timeout":
@@ -74,6 +84,17 @@ class FakeDeploy:
                 subprocess.run(["sleep", "86400"], timeout=self.read_timeout, check=False)
             except subprocess.TimeoutExpired:
                 raise ProdError(f"读生产 {self.read_timeout:g} 秒没回，放弃") from None
+
+    def hold(self, point: str) -> None:
+        """契约测试的交错场景：停在这一点，等对面放行。"""
+        if self.fault != point:
+            return
+        (self.prod / "hold_waiting").touch()
+        end = time.monotonic() + self.deadline
+        while not (self.prod / "hold_resume").exists():
+            if time.monotonic() > end:
+                raise ProdError("停着等放行，等到超时")
+            time.sleep(0.02)
 
     def read_live(self) -> str:
         self.transport()
@@ -90,7 +111,7 @@ class FakeDeploy:
         try:
             raw = (self.prod / "lock").read_text(encoding="utf-8")
         except FileNotFoundError:
-            return {"held": False, "holder": None, "since": None}
+            return dict(LOCK_FREE)
         except (OSError, UnicodeDecodeError) as e:
             raise ProdError(f"读不到 lock：{type(e).__name__}") from None
         try:
@@ -114,21 +135,32 @@ class FakeDeploy:
             return None
         try:
             last = json.loads(lines[-1])
-            return {"sha": last["sha"], "result": last["result"], "at": last["at"]}
+            record = {"sha": last["sha"], "result": last["result"], "at": last["at"]}
         except (ValueError, KeyError, TypeError):
             raise ProdError("deploys.log 最后一行认不出") from None
+        if not (isinstance(record["sha"], str) and SHA_RE.fullmatch(record["sha"])
+                and record["result"] in RECORD_RESULTS
+                and isinstance(record["at"], str) and TIME_RE.fullmatch(record["at"])):
+            raise ProdError("deploys.log 最后一行认不出")
+        return record
 
     def acquire_lock(self) -> bool:
         self.transport()
+        self.hold("hold_before_lock")
         try:
             fd = os.open(self.prod / "lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             return False
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"holder": f"fake-deploy pid {os.getpid()}", "since": now()}, f)
+        self.hold("hold_after_lock")
         return True
 
     def release_lock(self) -> None:
+        try:
+            self.transport()
+        except ProdError:
+            return  # 连不上就放不掉：锁留在生产上，交给人处理
         (self.prod / "lock").unlink(missing_ok=True)
 
     def write_staging(self, target: str) -> None:
@@ -140,19 +172,26 @@ class FakeDeploy:
         if self.fault == "write_fail":
             raise StepFailed("切到新版本那一步失败（假生产拒写 live_sha）")
         (self.prod / "live_sha").write_text(target + "\n", encoding="utf-8")
+        if self.fault == "lost_after_write":
+            self.lost = True
 
     def write_record(self, target: str, result: str) -> dict:
+        self.transport()
         record = {"sha": target, "result": result, "at": now()}
-        with (self.prod / "deploys.log").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        try:
+            with (self.prod / "deploys.log").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+        except OSError as e:
+            raise ProdError(f"写不进 deploys.log：{type(e).__name__}") from None
         return record
 
     # ---------------------------------------------------------------- git
 
     def git(self, *args: str) -> subprocess.CompletedProcess | None:
         try:
-            return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+            return subprocess.run(["git", "-C", self.repo, *args], capture_output=True, encoding="utf-8",
+                                  errors="surrogateescape", timeout=30, check=False)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
 
     def is_ancestor(self, older: str, newer: str) -> bool | None:
@@ -168,10 +207,11 @@ class FakeDeploy:
         return p.stdout.strip()
 
     def migration_files(self, base: str, head: str) -> list | None:
-        p = self.git("diff", "--name-only", base, head)
+        # -z：路径原样给出、用 NUL 分隔。不带 -z 时 git 会给非 ASCII 路径加引号转义，按目录匹配就漏了
+        p = self.git("diff", "--name-only", "-z", base, head)
         if p is None or p.returncode != 0:
             return None
-        return [f for f in p.stdout.splitlines() if "migrations" in f.split("/")]
+        return [path for path in p.stdout.split("\0") if path and "migrations" in path.split("/")[:-1]]
 
     # ---------------------------------------------------------------- 三道闸：后代、迁移、锁
 
@@ -206,7 +246,7 @@ class FakeDeploy:
              extra=None, code=None) -> int:
         result = {
             "contract": CONTRACT, "repo": self.repo_name, "op": op, "ok": ok, "live_sha": live, "target_sha": target,
-            "touched": touched, "phase": phase, "checks": list(checks), "lock": lock or dict(LOCK_NOT_READ),
+            "touched": touched, "phase": phase, "checks": list(checks), "lock": dict(lock or LOCK_NOT_READ),
             "record": record,
         }
         result.update(extra or {})
@@ -243,40 +283,82 @@ class FakeDeploy:
             return self.emit("deploy", ok, live=live, target=target, phase="precheck", lock=lock, checks=checks)
         try:
             locked = self.acquire_lock()
+            if not locked:
+                lock = self.read_lock()
         except ProdError as e:
-            checks.append(check("acquire_lock", None, str(e)))
-            return self.emit("deploy", None, live=live, target=target, phase="lock", lock=lock, checks=checks)
+            checks.append(check("read_production", None, str(e)))
+            return self.emit("deploy", None, live=live, target=target, phase="lock", checks=checks)
         if not locked:
-            checks[-1] = check("lock", False, "加锁时已经被别人占了")
-            return self.emit("deploy", False, live=live, target=target, phase="lock", checks=checks)
+            # 预检之后别人抢先加了锁；读回来又说没人占，就是说不准
+            checks[3] = check("lock", False if lock["held"] else None, lock["holder"] or "加锁没成，锁却读着是空的")
+            return self.emit("deploy", verdict(checks), live=live, target=target, phase="lock", lock=lock,
+                             checks=checks)
+        try:
+            return self.deploy_locked(target)
+        finally:
+            self.release_lock()
+
+    def deploy_locked(self, target: str) -> int:
+        """已经拿到锁。预检和加锁之间线上可能被别的部署换掉，所以先在锁内重读线上版本、重跑检查，再动生产。"""
+        try:
+            live = self.read_live()
+        except ProdError as e:
+            return self.emit("deploy", None, target=target, phase="lock",
+                             checks=[check("read_production", None, str(e))])
+        checks = self.prechecks(live, LOCK_FREE, target)
+        ok = verdict(checks)
+        if ok is not True:
+            return self.emit("deploy", ok, live=live, target=target, phase="lock", lock=LOCK_FREE, checks=checks)
+        return self.switch(target, checks)
+
+    def switch(self, target: str, checks: list) -> int:
         # 从这里起算动过生产：哪怕下面第一步就报错，也不能再报「没动」
-        phase = "switch"
+        failed = None
         try:
             self.write_staging(target)
             self.write_live(target)
-            if self.read_live() != target:
-                raise StepFailed("切换后线上不是目标版本")
-            phase = "record"
-            record = self.write_record(target, "deployed")
         except StepFailed as e:
-            return self.deploy_failed(target, phase, checks, str(e))
-        except (ProdError, OSError) as e:
-            checks.append(check(phase, None, str(e)))
-            return self.emit("deploy", None, touched=True, target=target, phase=phase, checks=checks)
-        finally:
-            self.release_lock()
-        return self.emit("deploy", True, touched=True, live=target, target=target, phase="done", checks=checks,
-                         lock={"held": False, "holder": None, "since": None}, record=record)
-
-    def deploy_failed(self, target: str, phase: str, checks: list, error: str) -> int:
-        checks.append(check(phase, False, error))
-        record = self.write_record(target, "failed")
+            failed = str(e)
+        except ProdError as e:
+            return self.deploy_unknown(target, "switch", checks, str(e))
+        # 读失败优先：步骤明确失败了，但回头读不出线上是哪一版，整体就是未知
         try:
             live = self.read_live()
-        except ProdError:
-            live = None
+        except ProdError as e:
+            if failed:
+                checks.append(check("switch", False, failed))
+            return self.deploy_unknown(target, "switch", checks, str(e))
+        if failed is None and live != target:
+            failed = "切换后线上不是目标版本"
+        if failed:
+            return self.deploy_failed(target, "switch", checks, failed, live)
+        try:
+            record = self.write_record(target, "deployed")
+        except ProdError as e:
+            checks.append(check("record", None, str(e)))
+            return self.emit("deploy", None, touched=True, target=target, phase="record", checks=checks)
+        return self.emit("deploy", True, touched=True, live=live, target=target, phase="done", checks=checks,
+                         lock=LOCK_FREE, record=record)
+
+    def deploy_failed(self, target: str, phase: str, checks: list, error: str, live: str) -> int:
+        checks.append(check(phase, False, error))
+        try:
+            record = self.write_record(target, "failed")
+        except ProdError as e:
+            checks.append(check("record", None, str(e)))
+            return self.emit("deploy", None, touched=True, target=target, phase="record", checks=checks)
         return self.emit("deploy", False, touched=True, live=live, target=target, phase=phase, checks=checks,
-                         record=record)
+                         lock=LOCK_FREE, record=record)
+
+    def deploy_unknown(self, target: str, phase: str, checks: list, error: str) -> int:
+        """动过生产之后结果拿不准：能写就留一条 unknown 记录，写不进去就在检查项里写明。"""
+        checks.append(check("read_production", None, error))
+        try:
+            record = self.write_record(target, "unknown")
+        except ProdError as e:
+            record = None
+            checks.append(check("record", None, str(e)))
+        return self.emit("deploy", None, touched=True, target=target, phase=phase, checks=checks, record=record)
 
     def op_verify(self, phase: str, target: str) -> int:
         try:
@@ -300,6 +382,8 @@ class FakeDeploy:
         return bool(SHA_RE.fullmatch(value))
 
     def parse(self, argv: list) -> tuple:
+        if not self.has_entry():
+            raise UsageError("没给生产入口（这份假实现只认 DEPLOY_CONTRACT_PROD 和 DEPLOY_CONTRACT_REPO）")
         if not argv:
             raise UsageError("缺子命令")
         op, args = argv[0], argv[1:]
@@ -317,7 +401,8 @@ class FakeDeploy:
         return op, args
 
     def main(self, argv: list) -> int:
-        sys.stdout.reconfigure(encoding="utf-8")
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         try:
             op, args = self.parse(argv)
         except UsageError as e:
