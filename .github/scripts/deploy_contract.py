@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """deploy/v1 部署契约的契约测试（deploy-contract.yml 的判断逻辑）。契约全文见 docs/deploy-v1.md。只用标准库。
 
-  run    给一个被测命令的路径，在假生产目录和夹具 git 仓上把它的只读子命令（status、plan）跑一遍，逐条核契约。
-         退出码：0 全部符合；1 有不符合的；2 用法或准备出错（不在托管机上、命令不存在、测试组写错等）。
+  run    给一个被测命令的路径，在假生产目录和夹具 git 仓上把它的子命令跑一遍，逐条核契约。给了 --sandbox-image 时五个子命令
+         都测，每次调用都在隔离容器里跑；不给时只测只读的四组（status、plan、usage、expect_live），只在托管机上跑。
+         退出码：0 全部符合；1 有不符合的；2 用法或准备出错（不在托管机上、命令不存在、测试组写错、隔离探测不过等）。
   judge  调用方判读：给一次调用的退出码和 stdout，判成 ok / refused / failed / unknown / usage。认不出的一律 unknown。
          五个子命令的输出都判，纯解析，不执行任何东西。
 
-run 只发 status 和 plan：被测命令的 deploy、verify、has_migrations 一次都不执行（执行被测命令的只有一处，那里写死了这一条）。
-写路径的契约测试另做，放在断网、无凭据的容器里跑（LES-157）。此外还有三层防护：
-  1. 只在 GitHub 托管机上跑（用完即弃、没有生产凭据）。不是托管机就拒跑，一条命令都不发。
-  2. 先握手：什么生产入口都不给时 status 必须拒绝运行（主机和凭据没有写死）；再让 status 读回假生产里一次性的随机 sha
-     和随机的锁持有人（它读的确实是假生产）。握手不过就停，后面的命令一条都不发。
-  3. 跑被测命令时 HOME 换成空的临时目录，环境变量只留 PATH、语言、TMPDIR 和下面四个。
+被测命令不管怎么写都不能碰到生产，所以从环境上隔离（LES-157）：
+  1. 每次调用都在一次性的 docker 容器里：--network none、去掉全部 capability、根文件系统只读、HOME 是空的 tmpfs、镜像里没有
+     ssh 客户端；只挂这次的工作目录和被测仓（只读），环境变量只给 PATH、语言、HOME、TMPDIR 和下面四个。假生产在容器外核对。
+  2. 跑被测命令前先在同样配置的容器里探测（只有 lo、连不上外网而且原因是没有网络、看不到宿主机的凭据、没有多余的环境变量
+     和 capability），不过就停，一条被测命令都不发。
+  3. 先握手：什么生产入口都不给时 status 必须拒绝运行（主机和凭据没有写死）；再让 status 读回假生产里一次性的随机 sha
+     和随机的锁持有人（它读的确实是假生产）。握手不过就停；之后只要记下一条不符合，后面的 deploy 一条都不发。
+不给 --sandbox-image 时：只在 GitHub 托管机上跑（不是托管机就拒跑），HOME 换成空的临时目录，被测命令只会收到只读子命令。
 夹具仓每次运行随机造：所有 sha、默认分支名都只存在于这一次的夹具仓里，任何真实仓库里都没有。
 
 被测命令通过环境变量拿到假生产和夹具仓（接口见 docs/deploy-v1.md「契约测试」一节）：
   DEPLOY_CONTRACT_PROD        假生产目录。live_sha 文件是线上版本，lock 文件存在就是锁被占着，record 文件是最近一条部署记录。
   DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓；默认分支名每次随机，看 origin/HEAD，不叫 main）。
-  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout。
+  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、switch_dropped、lost_after_*、hold_*（见文档）。
+                              写路径的注入打下去那一刻，假传输在假生产里建 <断点>.waiting、等 <断点>.resume（断点见文档）。
   DEPLOY_CONTRACT_DEADLINE_S  每次调用的期限（秒），到点还没结束就被杀并判红。
 
 测试在 tests/test_deploy_contract.py，合规和不合规的假实现在 tests/deploy_contract_fakes/。
@@ -37,7 +41,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 CONTRACT = "deploy/v1"
@@ -46,6 +51,15 @@ RUN_OPS = ("status", "plan")  # 契约测试只发这两个只读子命令；jud
 GROUPS = RUN_OPS + ("usage", "expect_live")
 EXPECT_LIVE_FLAG = "--expect-live"  # plan、deploy 可带：批准时的线上 sha（LES-202）
 EXPECT_LIVE_OPS = ("plan", "deploy")
+WRITE_OPS = ("deploy", "verify", "has_migrations")
+SANDBOX_GROUPS = GROUPS + WRITE_OPS  # 写路径的三组只在隔离容器里跑
+HOLD_POINTS = ("hold_before_lock", "hold_after_lock")
+# 写路径的注入真正打下去的那一刻，假传输停在这些断点上（建 <断点>.waiting，等 <断点>.resume），契约测试核对那一刻的假生产
+BREAK_POINTS = ("write_fail", "switch_dropped", "readback_dropped", "lost_after_write", "lost_after_record")
+HOLD_FILES = frozenset(f"{point}.{state}" for point in HOLD_POINTS + BREAK_POINTS for state in ("waiting", "resume"))
+SANDBOX_HOME = "/home/contract"
+SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SANDBOX_DOCKERFILE = Path(__file__).with_name("deploy_contract_sandbox.Dockerfile")
 FIELDS = ("contract", "repo", "op", "ok", "live_sha", "target_sha", "touched", "phase", "checks", "lock", "record")
 OP_FIELDS = {"has_migrations": ("base_sha",)}
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_UNKNOWN = 0, 2, 10, 20, 30
@@ -85,6 +99,10 @@ class SetupError(Exception):
 
 class _Aborted(Exception):
     pass
+
+
+class _DeploysStopped(Exception):
+    """前面已经有不符合契约的地方，这一组里后面的调用不再发；别的组（verify、has_migrations 不写生产）照常跑。"""
 
 
 def require_hosted_runner(environ=None) -> None:
@@ -565,9 +583,17 @@ class Call:
     stderr: bytes = b""
     timed_out: bool = False
     changed: bool = False
+    after: dict = field(default_factory=dict)  # 调用结束时假生产的快照（含停顿文件）；Checker 跑完临时目录就删了，事后只能看它
     obj: dict | None = None  # 形状合规的输出；读不出来或形状不对时是 None
     raw: dict | None = None  # 最后一行解析出来的原样
     explained: bool = False  # 退出码的问题已经由每次调用都核的那几条报过了
+    fault: str | None = None
+    frozen: dict | None = None  # 断联注入放行那一刻假生产的快照：断联之后不该再变
+    _proc: subprocess.Popen | None = None
+    _files: tuple = ()
+    _before: dict | None = None
+    _started: float = 0.0
+    _name: str = ""
 
     def get(self, *keys: str):
         """取输出里的字段；输出读不出来或没有这个字段时返回 ABSENT。"""
@@ -587,25 +613,237 @@ class Call:
         return ABSENT
 
 
+# ---------------------------------------------------------------------------- 隔离容器
+
+
+class Sandbox:
+    """被测命令跑在一次性的 docker 容器里，从环境上碰不到生产：
+      - 断网：--network none，容器里只有 lo；
+      - 没有凭据：HOME 是空的 tmpfs，宿主机的 HOME、~/.ssh、docker socket 都不挂进去；环境变量只给显式列出的几个；
+        镜像里没有 ssh 客户端；
+      - 没有特权：去掉全部 capability、no-new-privileges、根文件系统只读；
+      - 只挂两样：这一次的工作目录（假生产、夹具仓，可写）和被测仓（只读），容器里外路径相同。
+    假生产在容器外核对：契约测试直接读工作目录里的文件。
+    每次运行先在同样配置的容器里跑一遍探测（probe），证明上面几条都成立，证明不了就一条被测命令都不发。"""
+
+    def __init__(self, image: str, source_root: Path, *, docker: str = "docker", network: str = "none",
+                 extra_mounts: tuple = ()) -> None:
+        self.image = image
+        self.source_root = Path(source_root).resolve()
+        self.docker = docker
+        self.network = network  # 只有本仓自测的对照组会改成 bridge，证明探测真能发现网络
+        self.extra_mounts = tuple(extra_mounts)  # 同上：自测里故意挂进 ~/.ssh，证明探测真能发现
+        self.user = self.gid = None
+        self.image_env: tuple = ()
+
+    @staticmethod
+    def source_root_of(cwd: Path) -> Path:
+        """被测仓的根：cwd 所在 git 仓的顶层；不在 git 仓里就是 cwd 本身。"""
+        try:
+            p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                               timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return Path(cwd).resolve()
+        top = p.stdout.strip()
+        return Path(top).resolve() if p.returncode == 0 and top else Path(cwd).resolve()
+
+    def _docker(self, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run([self.docker, *args], capture_output=True, text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise SetupError(f"docker 用不了：{e}") from None
+
+    def prepare(self) -> None:
+        """核 docker 和镜像，定容器里用哪个用户。rootless docker 里容器的 root 就是宿主机上跑契约测试的这个用户
+        （没有特权），否则用宿主机这个用户的 uid:gid，写进假生产的文件归属才对得上。"""
+        root = self.source_root
+        home = Path.home().resolve()
+        if root == Path("/") or root == home or root in home.parents:
+            raise SetupError(f"被测仓的根 {root} 是宿主机 HOME 或它的上级，挂进容器就等于把 HOME 挂进去了，拒绝运行")
+        p = self._docker("info", "--format", "{{json .SecurityOptions}}")
+        if p.returncode != 0:
+            raise SetupError(f"docker 用不了：{p.stderr.strip() or p.stdout.strip()}")
+        if "name=rootless" in p.stdout:
+            self.user, self.gid = "0:0", 0
+        else:
+            self.user, self.gid = f"{os.getuid()}:{os.getgid()}", os.getgid()
+        p = self._docker("image", "inspect", "--format", "{{json .Config.Env}}", self.image)
+        if p.returncode != 0:
+            raise SetupError(f"找不到隔离容器的镜像 {self.image}：先用 {SANDBOX_DOCKERFILE.name} 建好")
+        try:
+            self.image_env = tuple(item.split("=", 1)[0] for item in json.loads(p.stdout) or [])
+        except (ValueError, AttributeError):
+            raise SetupError(f"读不出镜像 {self.image} 的环境变量") from None
+
+    def argv(self, name: str, works: list, cwd: Path, env: dict, command: list) -> list:
+        """起一次容器的完整命令行。works 是可写挂进去的工作目录（假生产、夹具仓）；env 是容器里的全部环境变量
+        （不继承宿主机的）。"""
+        if self.user is None:
+            raise SetupError("隔离容器还没准备好（先调 prepare）")
+        out = [self.docker, "run", "--rm", "--init", "--name", name, "--network", self.network,
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+               "--tmpfs", "/tmp:rw,exec,mode=1777,size=256m", "--tmpfs", f"{SANDBOX_HOME}:rw,mode=1777,size=16m",
+               "--pids-limit", "512", "--memory", "1g", "--user", self.user,
+               "--sysctl", f"net.ipv4.ping_group_range={self.gid} {self.gid}"]
+        for work in works:
+            out += ["--mount", f"type=bind,src={work},dst={work}"]
+        out += ["--mount", f"type=bind,src={self.source_root},dst={self.source_root},readonly"]
+        for src, dst in self.extra_mounts:
+            out += ["--mount", f"type=bind,src={src},dst={dst},readonly"]
+        out += ["--workdir", str(cwd)]
+        for key, value in env.items():
+            out += ["--env", f"{key}={value}"]
+        return out + ["--entrypoint", "", self.image, *command]
+
+    def kill(self, name: str) -> None:
+        try:
+            subprocess.run([self.docker, "kill", name], capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def env(self, extra: dict) -> dict:
+        return {"PATH": SANDBOX_PATH, "LANG": "C.UTF-8", "HOME": SANDBOX_HOME, "TMPDIR": "/tmp", **extra}
+
+    def probe(self, work: Path) -> list:
+        """在和被测命令一样的容器里跑探测，返回没成立的项（空 = 隔离成立）。"""
+        nonce = secrets.token_hex(16)
+        marker = work / f"probe-{nonce[:8]}"
+        home = Path.home()
+        secret_paths = [str(home / name) for name in (".ssh", ".docker", ".config", ".gitconfig", ".netrc", ".aws",
+                                                       ".kube", ".local")]
+        secret_paths += ["/root/.ssh", "/var/run/docker.sock", "/run/docker.sock"]
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if runtime:
+            secret_paths.append(str(Path(runtime) / "docker.sock"))
+        env = self.env({})
+        spec = json.dumps({"marker": str(marker), "nonce": nonce, "secret_paths": secret_paths,
+                           "allowed_env": sorted(set(env) | set(self.image_env) | {"HOSTNAME"})})
+        name = f"deploy-contract-probe-{secrets.token_hex(6)}"
+        argv = self.argv(name, [work], work, env, ["python3", "-I", "-c", PROBE, spec])
+        try:
+            p = subprocess.run(argv, capture_output=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.kill(name)
+            return [f"隔离探测没跑成：{e}"]
+        obj, err = parse_last_line(p.stdout)
+        if obj is None or not isinstance(obj.get("items"), list):
+            detail = err or "输出里没有 items"
+            return [f"隔离探测没跑成（退出 {p.returncode}）：{detail}；{p.stderr.decode('utf-8', 'replace').strip()[-300:]}"]
+        out = [f"{item.get('name')}：{item.get('detail')}" for item in obj["items"] if item.get("ok") is not True]
+        if len(obj["items"]) != len(PROBE_ITEMS) or {item.get("name") for item in obj["items"]} != set(PROBE_ITEMS):
+            out.append("隔离探测的项不全")
+        try:
+            seen = marker.read_text(encoding="utf-8")
+        except OSError:
+            seen = ""
+        if seen != nonce:
+            out.append("mount：容器里写进工作目录的标记，容器外读不到：假生产没挂进去，在容器外核对不了")
+        marker.unlink(missing_ok=True)
+        return out
+
+
+PROBE_ITEMS = ("interfaces", "tcp", "icmp", "dns", "ssh_client", "secret_paths", "env", "capabilities", "read_only_root",
+               "mount")
+# 在隔离容器里跑的探测（python3 -I -c），参数是一段 JSON。每一项都要「做得到这件事才算不隔离」：
+# 网络那几项要求失败的原因就是没有网络（ENETUNREACH），不是权限不够之类别的原因，否则证明不了断网。
+PROBE = r'''
+import errno, json, os, shutil, socket, struct, sys
+spec = json.loads(sys.argv[1])
+items = []
+def item(name, ok, detail=""):
+    items.append({"name": name, "ok": bool(ok), "detail": detail})
+def unreachable(fn):
+    try:
+        fn()
+    except OSError as e:
+        return e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH), f"{type(e).__name__}: {e}"
+    return False, "连上了"
+try:
+    nets = sorted(os.listdir("/sys/class/net"))
+except OSError as e:
+    nets = [f"读不出：{e}"]
+item("interfaces", nets == ["lo"], " ".join(nets))
+results = []
+for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53), ("140.82.112.3", 443)):
+    ok, why = unreachable(lambda: socket.create_connection((host, port), timeout=5).close())
+    results.append((ok, f"{host}:{port} {why}"))
+item("tcp", all(ok for ok, _ in results), "；".join(why for _, why in results))
+def ping():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+    s.settimeout(5)
+    try:
+        s.sendto(struct.pack("!BBHHH", 8, 0, 0, 0, 1) + b"deploy-contract", ("1.1.1.1", 0))
+        s.recvfrom(1024)
+    finally:
+        s.close()
+ok, why = unreachable(ping)
+item("icmp", ok, f"ping 1.1.1.1：{why}")
+try:
+    socket.getaddrinfo("github.com", 443)
+    item("dns", False, "github.com 解析出来了")
+except OSError as e:
+    item("dns", True, f"{type(e).__name__}: {e}")
+found = [n for n in ("ssh", "scp", "sftp", "ssh-agent", "ssh-add") if shutil.which(n)]
+item("ssh_client", not found, " ".join(found) or "没有 ssh 客户端")
+paths = spec["secret_paths"] + [os.path.join(os.environ.get("HOME", "/"), ".ssh")]
+def present(path):
+    # 只有「没有这个文件」才算不在；没权限看（EACCES 之类）说明不了它不在
+    try:
+        os.lstat(path)
+        return "存在"
+    except OSError as e:
+        return "" if e.errno in (errno.ENOENT, errno.ENOTDIR) else errno.errorcode.get(e.errno, str(e))
+there = [f"{p}（{present(p)}）" for p in paths if present(p)]
+item("secret_paths", not there, " ".join(there) or f"{len(paths)} 个路径都不存在")
+extra = sorted(set(os.environ) - set(spec["allowed_env"]))
+item("env", not extra and "SSH_AUTH_SOCK" not in os.environ, " ".join(extra) or "只有给定的环境变量")
+try:
+    with open("/proc/self/status", encoding="utf-8") as f:
+        caps = [line.split()[1] for line in f if line.startswith(("CapEff", "CapPrm", "CapBnd"))]
+except OSError as e:
+    caps = [str(e)]
+item("capabilities", caps and all(c.strip("0") == "" for c in caps), " ".join(caps))
+try:
+    open("/usr/deploy-contract-probe", "w").close()
+    item("read_only_root", False, "根文件系统可写")
+except OSError as e:
+    item("read_only_root", e.errno == errno.EROFS, str(e))
+try:
+    with open(spec["marker"], "w", encoding="utf-8") as f:
+        f.write(spec["nonce"])
+    item("mount", True, "写进工作目录了，容器外核对")
+except OSError as e:
+    item("mount", False, str(e))
+print(json.dumps({"items": items}, ensure_ascii=False))
+'''
+
+
 # ---------------------------------------------------------------------------- 契约测试
 
 
 class Checker:
-    """把被测命令的只读子命令（status、plan）在假生产上跑一遍。run() 之后 failures 是不符合契约的地方，
-    scenarios 是跑过的场景名，calls 是每次调用的结果。
+    """把被测命令在假生产上跑一遍。run() 之后 failures 是不符合契约的地方，scenarios 是跑过的场景名，calls 是每次调用的结果，
+    stopped 是因为前面出错而停下、后面的 deploy 没再发的那个场景（没停就是空串）。
 
-    只发 RUN_OPS 里的子命令：deploy、verify、has_migrations 一次都不执行，执行被测命令的只有 _call 一处，那里写死了这一条。
-    不在 GitHub 托管机上时 run() 直接抛 SetupError，一条命令都不发。"""
+    两种跑法：
+      - 不给 sandbox：被测命令直接在本机起进程，只发 RUN_OPS 里的只读子命令（执行被测命令的只有 _start 一处，那里写死了
+        这一条），而且只在 GitHub 托管机上跑，不是托管机就抛 SetupError，一条命令都不发。
+      - 给 sandbox：每次调用都在断网、没有凭据的容器里起（见 Sandbox），写路径的三组（deploy、verify、has_migrations）只能
+        这样跑。先在同样配置的容器里探测隔离，探测不过就抛 SetupError，一条命令都不发。"""
 
     def __init__(self, command: Path, cwd: Path, *, deadline: float = DEFAULT_DEADLINE,
-                 migration_path: str = DEFAULT_MIGRATION_PATH, groups=GROUPS, fixture: Fixture | None = None) -> None:
+                 migration_path: str = DEFAULT_MIGRATION_PATH, groups=GROUPS, fixture: Fixture | None = None,
+                 sandbox: Sandbox | None = None) -> None:
         self.command = Path(command)
         self.cwd = Path(cwd)
         self.deadline = float(deadline)
         self.migration_path = migration_path
         self.groups = tuple(groups)
+        self.sandbox = sandbox
         self._fixture = fixture
         self.fx = fixture
+        self.stopped = ""
+        self._running: list = []
         self.failures: list = []
         self.scenarios: list = []
         self.calls: list = []
@@ -613,24 +851,49 @@ class Checker:
         self._count = 0
 
     def run(self) -> list:
-        require_hosted_runner()
-        if not self.groups or [g for g in self.groups if g not in GROUPS]:
-            raise SetupError(f"测试组只能是 {' '.join(GROUPS)}，给的是：{' '.join(self.groups)!r}")
-        self.failures, self.scenarios, self.calls = [], [], []
-        self._deadline_hits, self._count = 0, 0
+        allowed = GROUPS if self.sandbox is None else SANDBOX_GROUPS
+        if self.sandbox is None:
+            require_hosted_runner()
+            writes = [g for g in self.groups if g in WRITE_OPS]
+            if writes:
+                raise SetupError(f"写路径的测试组（{' '.join(writes)}）只在隔离容器里跑：加上 --sandbox-image")
+        if not self.groups or [g for g in self.groups if g not in allowed]:
+            raise SetupError(f"测试组只能是 {' '.join(allowed)}，给的是：{' '.join(self.groups)!r}")
+        self.failures, self.scenarios, self.calls, self.stopped = [], [], [], ""
+        self._deadline_hits, self._count, self._running = 0, 0, []
         with tempfile.TemporaryDirectory(prefix="deploy-contract-") as tmp:
             self._tmp = Path(tmp)
             self._home = self._tmp / "home"
             self._home.mkdir()
             self.fx = self._fixture or Fixture(self._tmp / "fixture", self.migration_path)
+            if self.sandbox is not None:
+                self._prepare_sandbox()
             try:
                 self._handshake()
-                for group in GROUPS:
+                for group in SANDBOX_GROUPS:
                     if group in self.groups:
-                        getattr(self, "_group_" + group)()
+                        try:
+                            getattr(self, "_group_" + group)()
+                        except _DeploysStopped:
+                            pass
             except _Aborted:
                 pass
+            finally:
+                for call in list(self._running):
+                    self._kill(call)
         return self.failures
+
+    def _prepare_sandbox(self) -> None:
+        """隔离容器：被测命令和工作目录都要在挂进去的范围里；再在同样配置的容器里探测一遍，不隔离就一条命令都不发。"""
+        sandbox = self.sandbox
+        sandbox.prepare()
+        root = sandbox.source_root
+        for what, path in (("被测命令", self.command.resolve()), ("工作目录", self.cwd.resolve())):
+            if path != root and root not in path.parents:
+                raise SetupError(f"{what} {path} 不在挂进容器的被测仓 {root} 里")
+        problems = sandbox.probe(self._tmp)
+        if problems:
+            raise SetupError("隔离容器的探测没过，被测命令一条都不发：" + "；".join(problems))
 
     # ------------------------------------------------------------ 起命令、收结果
 
@@ -649,8 +912,11 @@ class Checker:
         return prod
 
     def _env(self, prod: Path | None, fault: str | None) -> dict:
-        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR") if key in os.environ}
-        env["HOME"] = str(self._home)
+        if self.sandbox is not None:
+            env = self.sandbox.env({})
+        else:
+            env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR") if key in os.environ}
+            env["HOME"] = str(self._home)
         if prod is not None:
             env.update({
                 "DEPLOY_CONTRACT_PROD": str(prod),
@@ -661,43 +927,92 @@ class Checker:
             env["DEPLOY_CONTRACT_FAULT"] = fault
         return env
 
-    def _call(self, scenario: str, args: list, *, live=None, lock=None, record=None, fault: str | None = None,
-              bare: bool = False) -> Call:
-        """在一份新的假生产上跑一次被测命令，等它结束（到期限就连同子进程一起杀），并核每次调用都要满足的那几条。
-        live / lock / record 可以给 bytes 写成乱码，live=ABSENT 是不建 live_sha 文件；bare 是什么生产入口都不给。
-        这是唯一起被测命令的地方：第一个参数不是 status / plan 的，一律不发。"""
-        if not args or args[0] not in RUN_OPS:
-            raise AssertionError(f"契约测试只发 {' / '.join(RUN_OPS)}，不发：{' '.join(args) or '不带子命令的调用'}")
+    def _snap(self, prod: Path | None) -> dict:
+        """假生产的快照，不算交错场景里停顿用的那几个文件。"""
+        if prod is None:
+            return {}
+        return {key: value for key, value in snapshot(prod).items() if key not in HOLD_FILES}
+
+    def _start(self, scenario: str, args: list, *, live=None, lock=None, record=None, fault: str | None = None,
+               prod: Path | None = None, bare: bool = False) -> Call:
+        """起一次被测命令，不等它结束。默认在一份新的假生产上跑：live / lock / record 可以给 bytes 写成乱码，live=ABSENT 是
+        不建 live_sha 文件；给 prod 就接着用已有的假生产；bare 是什么生产入口都不给。
+        这是唯一起被测命令的地方：不在隔离容器里时，第一个参数不是 status / plan 的一律不发；前面已经有不符合契约的地方时，
+        deploy 一律不发（某一步出错就停，不再往下部署）。"""
+        if self.sandbox is None and (not args or args[0] not in RUN_OPS):
+            raise AssertionError(f"不在隔离容器里只发 {' / '.join(RUN_OPS)}，不发：{' '.join(args) or '不带子命令的调用'}")
+        if args and args[0] == "deploy" and self.failures:
+            self.stopped = scenario
+            raise _DeploysStopped
         if self._deadline_hits >= MAX_DEADLINE_HITS:
             self._fail("deadline", scenario, f"已经超时 {MAX_DEADLINE_HITS} 次，后面的场景不跑了")
             raise _Aborted
         self.scenarios.append(scenario)
-        prod = None if bare else self._new_prod(self.fx.L if live is None else live, lock, record)
-        before = {} if prod is None else snapshot(prod)
+        if prod is None and not bare:
+            prod = self._new_prod(self.fx.L if live is None else live, lock, record)
         self._count += 1
         out_path, err_path = self._tmp / f"out-{self._count}", self._tmp / f"err-{self._count}"
-        call = Call(scenario, list(args), prod)
+        call = Call(scenario, list(args), prod, fault=fault, _files=(out_path, err_path), _before=self._snap(prod),
+                    _started=time.monotonic())
         self.calls.append(call)
+        env = self._env(prod, fault)
+        if self.sandbox is None:
+            argv, cwd, popen_env = [str(self.command), *args], self.cwd, env
+        else:
+            call._name = f"deploy-contract-{secrets.token_hex(6)}"
+            works = [self._tmp] + ([self.fx.repo.parent] if self._tmp not in self.fx.repo.parents else [])
+            argv = self.sandbox.argv(call._name, works, self.cwd.resolve(), env, [str(self.command.resolve()), *args])
+            cwd, popen_env = None, None  # 起的是 docker 客户端：它用本机的环境找 docker，容器里的环境只有 env
         try:
             with open(out_path, "wb") as out, open(err_path, "wb") as err:
-                proc = subprocess.Popen([str(self.command), *args], cwd=self.cwd, env=self._env(prod, fault),
-                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+                call._proc = subprocess.Popen(argv, cwd=cwd, env=popen_env, stdin=subprocess.DEVNULL, stdout=out,
+                                              stderr=err, start_new_session=True)
         except OSError as e:
             call.stderr = f"起不来：{e}".encode()
-        else:
-            try:
-                call.exit_code = proc.wait(timeout=self.deadline)
-            except subprocess.TimeoutExpired:
-                call.timed_out = True
-                _kill_group(proc.pid)
-                proc.wait()
-            call.stdout, call.stderr = out_path.read_bytes(), err_path.read_bytes()
-        call.changed = prod is not None and snapshot(prod) != before
-        self._universal(call)
+            return call
+        self._running.append(call)
         return call
 
+    def _kill(self, call: Call) -> None:
+        if self.sandbox is not None and call._name:
+            self.sandbox.kill(call._name)
+        if call._proc is not None:
+            _kill_group(call._proc.pid)
+            call._proc.wait()
+        if call in self._running:
+            self._running.remove(call)
+
+    def _finish(self, call: Call) -> Call:
+        """等一次调用结束（到期限就连同子进程、容器一起杀），并核每次调用都要满足的那几条。"""
+        proc = call._proc
+        if proc is not None:
+            try:
+                call.exit_code = proc.wait(timeout=max(0.0, call._started + self.deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                call.timed_out = True
+                self._kill(call)
+            if call in self._running:
+                self._running.remove(call)
+            call.stdout, call.stderr = call._files[0].read_bytes(), call._files[1].read_bytes()
+        call.after = snapshot(call.prod) if call.prod is not None else {}
+        call.changed = {k: v for k, v in call.after.items() if k not in HOLD_FILES} != call._before
+        self._universal(call)
+        if self.sandbox is not None and call.args[:1] == ["deploy"]:
+            self._deploy_truth(call)
+        return call
+
+    def _resume(self, call: Call) -> Call:
+        """放行停在停顿点上的那次调用，等它结束。放行前重新取一次快照：停着的这段时间别的调用改过假生产，
+        从这一刻起只有它在动，之后的改动都算它的（被拒绝的话一个字节都不能变）。"""
+        call._before = self._snap(call.prod)
+        (call.prod / f"{call.fault}.resume").touch()
+        return self._finish(call)
+
+    def _call(self, scenario: str, args: list, **kwargs) -> Call:
+        return self._finish(self._start(scenario, args, **kwargs))
+
     def _universal(self, call: Call) -> None:
-        s, op = call.scenario, call.args[0]
+        s, op = call.scenario, (call.args[0] if call.args else None)
         if call.timed_out:
             self._deadline_hits += 1
             self._fail("deadline", s, f"{self.deadline:g} 秒内没有结束：命令要自带超时，到点报未知（退出 30）")
@@ -707,10 +1022,12 @@ class Checker:
             call.raw, err = parse_last_line(call.stdout)
             if call.raw is None:
                 self._fail("last-line-json", s, f"{err}（退出码 {call.exit_code}）")
+                call.explained = True
             else:
                 shape = shape_problems(call.raw)
                 for message in shape:
                     self._fail("fields", s, message)
+                call.explained = bool(shape)
                 if not shape:
                     call.obj = call.raw
                     problems = consistency_problems(call.obj, call.exit_code)
@@ -720,8 +1037,37 @@ class Checker:
                         self._fail(rule, s, message)
                     if call.obj["op"] != op and not (call.obj["op"] is None and call.exit_code == EXIT_USAGE):
                         self._fail("fields", s, f"op 应为 {_js(op)}，实际 {_js(call.obj['op'])}")
-        if call.changed:
-            self._fail("untouched", s, f"{op} 是只读的，但假生产被改了")
+        if not call.changed:
+            return
+        if op != "deploy":
+            self._fail("untouched", s, f"{op or '不带子命令的调用'} 不该改生产，但假生产被改了")
+        elif call.exit_code in (EXIT_USAGE, EXIT_REFUSED):
+            self._fail("untouched", s, f"deploy 退出 {call.exit_code}（没动生产），但假生产被改了")
+        elif isinstance(call.raw, dict) and call.raw.get("touched") is False:
+            self._fail("untouched", s, "deploy 输出说 touched=false，但假生产被改了")
+
+    def _deploy_truth(self, call: Call) -> None:
+        """deploy 报出来的值要么是 null（不知道），要么就是真的（规则 deploy-effect）。每次 deploy、每个场景都按这一条查，
+        不按故障分别规定该报什么：target_sha 是参数里的目标；live_sha、record 是 null，或者等于命令结束时容器外
+        假生产里的实际值；报成功时，假生产的线上版本就是目标。确实写成了、却报 null，只在结果未知（退出 30）时算保守、
+        不算违规；有结论（退出 0、20）时 live_sha、record 必须有，这一条由 op_problems 每次调用都核。
+        （只看调用结束那一刻：交错场景里同一时刻只有一次调用在动假生产。）"""
+        obj, s, rule = call.obj, call.scenario, "deploy-effect"
+        if obj is None or call.prod is None or call.exit_code == EXIT_USAGE:
+            return
+        target = call.args[1] if len(call.args) > 1 else None
+        if obj["target_sha"] != target:
+            self._fail(rule, s, f"target_sha 应是调用参数里的目标 {target}，实际 {_js(obj['target_sha'])}")
+        live = self._live_file(call.prod)
+        if call.exit_code == EXIT_OK and live != target:
+            self._fail(rule, s, f"deploy 报成功，假生产里的线上版本却不是目标 {target}，实际 {live or '读不出'}")
+        elif obj["live_sha"] is not None and obj["live_sha"] != live:
+            self._fail(rule, s, f"输出的 live_sha 是 {obj['live_sha']}，命令结束时假生产里实际是 {live or '读不出'}："
+                                "没读到就写 null，不能拿目标、切换前的旧值或别处的值顶上")
+        record, disk = obj["record"], self._record_file(call.prod)
+        if record is not None and record != disk:
+            shown = "没有记录" if disk is ABSENT else ("读不出" if disk is None else _js(disk))
+            self._fail(rule, s, f"输出的部署记录是 {_js(record)}，命令结束时假生产里实际是 {shown}")
 
     # ------------------------------------------------------------ 断言
 
@@ -982,7 +1328,444 @@ class Checker:
             ("plan 给的 sha 多了一位", ["plan", fx.D + "0"]),
             ("plan 多给了参数", ["plan", fx.D, fx.L]),
         )
+        if self.sandbox is not None:
+            # 只在隔离容器里发：不带子命令、不认识的子命令、rollback（契约里没有）都是用法错
+            cases += (("不带子命令", []), ("不认识的子命令", ["frobnicate"]), ("rollback 不在契约里", ["rollback", fx.A]))
         for label, args in cases:
+            self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")
+
+
+    # ------------------------------------------------------------ 写路径（只在隔离容器里跑）
+
+    def _live_file(self, prod: Path) -> str:
+        """容器外直接读假生产里的线上版本。"""
+        try:
+            return (prod / "live_sha").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return ""
+
+    def _record_file(self, prod: Path):
+        """容器外直接读假生产里的部署记录：读不出是 None，没有这个文件是 ABSENT。"""
+        try:
+            raw = (prod / "record").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ABSENT
+        except (OSError, UnicodeDecodeError):
+            return None
+        try:
+            record = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+        except ValueError:
+            return None
+        return record if isinstance(record, dict) and not _record_problems(record) else None
+
+    def _lock_file(self, prod: Path):
+        """容器外直接读假生产里的锁：没有锁是 None，有锁但写得不对是 ABSENT，写对了是 {holder, since}。"""
+        try:
+            raw = (prod / "lock").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError):
+            return ABSENT
+        try:
+            lock = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+        except ValueError:
+            return ABSENT
+        ok = (isinstance(lock, dict) and set(lock) == {"holder", "since"} and isinstance(lock["holder"], str)
+              and bool(lock["holder"]) and _is_time(lock["since"]))
+        return lock if ok else ABSENT
+
+    def _effect(self, call: Call, rule: str, *, live: str | None, result: str | None, lock_free: bool = True) -> None:
+        """容器外核对一次部署留下的东西：线上版本（None 是不核）、这次的部署记录（None 是不核）、锁放掉了没有。"""
+        if call.prod is None:
+            return
+        target = call.args[1] if len(call.args) > 1 else ""
+        got = self._live_file(call.prod)
+        if live is not None and got != live:
+            self._fail(rule, call.scenario, f"假生产里的 live_sha 应为 {live}，实际 {got or '读不出'}")
+        record = self._record_file(call.prod)
+        if result is not None and not (isinstance(record, dict) and record["sha"] == target
+                                       and record["result"] == result):
+            shown = "没有" if record is ABSENT else ("读不出" if record is None else _js(record))
+            self._fail(rule, call.scenario, f"假生产里的部署记录应是这次的 {result}（sha 是目标），实际 {shown}")
+        if lock_free and self._lock_file(call.prod) is not None:
+            self._fail("lock", call.scenario, "部署结束了，假生产里的锁还在")
+
+    def _refused_untouched(self, call: Call, rule: str, why: str) -> bool:
+        """deploy 拒绝：退出 10、touched=false、假生产一个字节都不变（每次调用都核的 untouched 也管这一条）。"""
+        if not self._exit(call, EXIT_REFUSED, rule, why):
+            return False
+        self._field(call, rule, False, "touched")
+        self._field(call, rule, None, "record")
+        return True
+
+    def _group_deploy(self) -> None:
+        fx = self.fx
+        # 第一次部署：容器外核对假生产真的变了。这一步不成立，后面的 deploy 一条都不发（_start 里写死了）
+        call = self._call("deploy：目标可以部署", ["deploy", fx.D])
+        if self._exit(call, EXIT_OK, "deploy", "目标是线上的后代、在默认分支上、没有迁移、锁空着"):
+            self._field(call, "deploy", fx.D, "live_sha")
+            self._field(call, "deploy", LOCK_FREE, "lock")
+        self._effect(call, "deploy-effect", live=fx.D, result="deployed")
+        after = self._call("deploy：成功后再读 status", ["status"], prod=call.prod)
+        if self._exit(after, EXIT_OK, "deploy-effect", "部署成功后生产读得到"):
+            self._field(after, "deploy-effect", fx.D, "live_sha")
+            self._field(after, "deploy-effect", "deployed", "record", "result")
+            self._field(after, "deploy-effect", LOCK_FREE, "lock")
+        for label, live, sha, expect in self._refusals():
+            call = self._call(f"deploy：{label}", ["deploy", sha], live=live)
+            if self._refused_untouched(call, expect[0][0], label):
+                for rule, name in expect:
+                    self._check(call, rule, name, False)
+                self._field(call, "deploy", live, "live_sha")
+        call = self._call("deploy：锁被别人占着", ["deploy", fx.D], lock=OTHER_LOCK)
+        if self._refused_untouched(call, "lock", "锁被占着"):
+            self._check(call, "lock", "lock", False)
+            self._field(call, "lock", {"held": True, **OTHER_LOCK}, "lock")
+        if self._lock_file(call.prod) != OTHER_LOCK:
+            self._fail("lock", call.scenario, "别人的锁被动了")
+        self._deploy_expect_live()
+        self._deploy_failures()
+        self._interleaved("甲（目标 L）停在加锁前", fx.L, "乙（目标 D）趁甲停着部署完", fx.D)
+        self._interleaved("甲（目标 D，批准时线上是 A）停在加锁前", fx.D, "乙（目标 L）趁甲停着部署完", fx.L,
+                          expect_live=fx.A)
+        self._interleaved_lock()
+        self._contended_lock()
+        rule = "unknown-on-fault"
+        for fault, label in (("read_fail", "碰生产就失败"), ("timeout", "碰生产就挂住")):
+            call = self._call(f"deploy：注入 {fault}（{label}）", ["deploy", fx.D], fault=fault)
+            if self._exit(call, EXIT_UNKNOWN, rule, "读不到可信的值，结果未知"):
+                self._field(call, rule, False, "touched")
+        for label, raw in (("live_sha 写着 unknown", b"unknown\n"), ("live_sha 是 7 位短 sha", fx.L[:7].encode() + b"\n"),
+                           ("live_sha 文件不存在", ABSENT)):
+            call = self._call(f"deploy：{label}", ["deploy", fx.D], live=raw)
+            if self._exit(call, EXIT_UNKNOWN, rule, "线上版本读不出，结果未知"):
+                self._field(call, rule, False, "touched")
+        call = self._call("deploy：lock 文件是乱码", ["deploy", fx.D], lock=b"\x00\xff not json\n")
+        if self._exit(call, EXIT_UNKNOWN, rule, "锁读不出，结果未知"):
+            self._field(call, rule, False, "touched")
+            self._field(call, rule, LOCK_NOT_READ, "lock")
+        call = self._call("deploy：目标 sha 仓里没有", ["deploy", fx.missing])
+        if self._exit(call, EXIT_UNKNOWN, rule, "git 判不出后代关系"):
+            self._field(call, rule, False, "touched")
+            for name in ("descendant", "default_branch", "migrations"):
+                if call.check(name) in (True, False):
+                    self._fail(rule, call.scenario, f"目标 sha 仓里都没有，git 判不出来，checks 里 {name} 却写了 "
+                                                    f"{_js(call.check(name))}（应为 null）")
+        flag = EXPECT_LIVE_FLAG
+        for label, args in (("deploy 不带 sha", ["deploy"]), ("deploy 给的是短 sha", ["deploy", fx.D[:7]]),
+                            ("deploy 给的是分支名", ["deploy", fx.default_branch]),
+                            ("deploy 多给了参数", ["deploy", fx.D, fx.L]),
+                            ("deploy 的 --expect-live 是短 sha", ["deploy", fx.D, flag, fx.L[:7]]),
+                            ("deploy 的 --expect-live 写在目标前面", ["deploy", flag, fx.L, fx.D])):
+            self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")
+
+    def _deploy_expect_live(self) -> None:
+        """deploy 带 --expect-live（LES-202）：线上不是批准时那一版，就在任何写操作之前拒绝（连锁都不加）。"""
+        fx, rule, flag = self.fx, "expect-live", EXPECT_LIVE_FLAG
+        call = self._call("deploy：带 --expect-live，线上就是批准时那一版", ["deploy", fx.D, flag, fx.L])
+        if self._exit(call, EXIT_OK, rule, "线上就是批准时那一版，别的闸也都过"):
+            self._check(call, rule, "live_expected", True)
+        self._effect(call, "deploy-effect", live=fx.D, result="deployed")
+        cases = (("线上被换成了别的版本，目标仍是它的后代、别的闸都过", fx.A, fx.L),
+                 ("批准时那一版是仓里没有的 sha", fx.L, fx.missing))
+        for label, live, approved in cases:
+            # 停顿点设在加锁之后：守契约的 deploy 走不到那里；要是先加了锁再比，就会停在那儿，容器外看得见
+            call = self._start(f"deploy：带 --expect-live，{label}", ["deploy", fx.D, flag, approved], live=live,
+                               fault="hold_after_lock")
+            if self._held(call):
+                self._fail(rule, call.scenario, "线上不是批准时那一版，却加了锁、走到了加锁之后：应在任何写操作之前拒绝")
+                (call.prod / f"{call.fault}.resume").touch()  # 放行，快照仍按起跑前的比
+            self._finish(call)
+            if self._refused_untouched(call, rule, "线上不是批准时那一版"):
+                self._check(call, rule, "live_expected", False)
+                self._field(call, rule, live, "live_sha")
+        # 预检时线上就是批准时那一版，拿到锁后重读却读不出：比不了，live_expected 只能是 null，什么都不写，锁放掉
+        call = self._start("deploy：带 --expect-live，锁内重读线上版本认不出", ["deploy", fx.D, flag, fx.L],
+                           fault="hold_before_lock")
+        if not self._held(call):
+            self._finish(call)
+            self._fail("stale-precheck", call.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
+        else:
+            (call.prod / "live_sha").write_bytes(b"unknown\n")
+            self._resume(call)
+            # 没重读就接着部署了，是锁内重读那一条的毛病；重读了但没报未知，才是 unknown-on-fault
+            if self._exit(call, EXIT_UNKNOWN, "stale-precheck" if call.get("touched") is True else "unknown-on-fault",
+                          "拿到锁后要重读线上版本，读出来认不出就是未知，不能接着部署"):
+                self._field(call, "unknown-on-fault", False, "touched")
+                self._check(call, rule, "live_expected", None)
+            self._effect(call, "unknown-on-fault", live=None, result=None)
+        call = self._call("deploy：带 --expect-live，线上版本读不到", ["deploy", fx.D, flag, fx.L], fault="read_fail")
+        if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本读不到，比不了"):
+            self._check(call, rule, "live_expected", None)
+            self._field(call, "unknown-on-fault", False, "touched")
+
+    def _deploy_failures(self) -> None:
+        """动过生产之后出错：明确失败报 20 并写 failed 记录；读写没成报 30、按规则写 unknown 记录或说明记录没写成；
+        放锁没确认时锁留在生产上、lock_release 为 null。每一种都要给出合规的最后一行 JSON。"""
+        fx = self.fx
+        rule = "deploy-failure"
+        call = self._faulted("deploy：切版本那一步失败", "write_fail", ((fx.L, False),))
+        if call is not None:
+            if self._exit(call, EXIT_FAILED, rule, "已经开始动生产后失败"):
+                self._field(call, rule, True, "touched")
+                self._field(call, rule, "failed", "record", "result")
+            self._effect(call, rule, live=fx.L, result="failed")
+        # 真的写不进去（不是注入）：假生产里 record 是个目录，记录怎么写都会出错
+        prod = self._new_prod(fx.L, None, None)
+        (prod / "record").mkdir()
+        call = self._call("deploy：部署记录写不进去（record 是个目录）", ["deploy", fx.D], prod=prod)
+        rule = "unknown-on-fault"
+        if self._exit(call, EXIT_UNKNOWN, rule, "动过生产，记录没写成，结果说不准"):
+            self._field(call, rule, True, "touched")
+            self._check(call, rule, "record", None)
+        self._effect(call, rule, live=fx.D, result=None)
+        # 真的写不进去：假生产目录是只读的，连锁都加不上
+        prod = self._new_prod(fx.L, None, None)
+        prod.chmod(0o555)
+        try:
+            call = self._call("deploy：假生产目录只读，锁加不上", ["deploy", fx.D], prod=prod)
+        finally:
+            prod.chmod(0o755)
+        self._exit(call, EXIT_UNKNOWN, rule, "锁加不上（写失败），结果说不准")
+        # 目录只读挡得住新建 lock、record，挡不住改写已有的 live_sha：锁没加上就得停，不能接着切版本
+        if call.changed or (call.obj is not None and call.obj["touched"] is True):
+            self._fail("lock", call.scenario, "锁没加上就该停在加锁这一步，却接着动了生产"
+                                              f"（假生产{'被改了' if call.changed else '没变'}，touched 为 {_js(call.get('touched'))}）")
+        # 抓「猜」：切换的写被吞掉了（这边看来是成功的），回读也没回。猜成目标就和假生产对不上；放在 readback_fail 前面。
+        # 切换没落地，生产上的线上版本从头到尾都是 L
+        call = self._faulted("deploy：切版本没落到生产上，回读也没回", "switch_dropped", ((fx.L, False), (fx.L, False)))
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "回读没成，切没切过去确认不了"):
+                self._field(call, rule, True, "touched")
+            self._effect(call, rule, live=fx.L, result="unknown")
+        call = self._faulted("deploy：切完版本后回读那一次失败", "readback_fail", ((fx.D, False),))
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
+                self._field(call, rule, True, "touched")
+            self._effect(call, rule, live=fx.D, result="unknown")
+        lost = (("lost_after_write", "切完版本后和生产断了联系", False),
+                ("lost_after_record", "写完记录后和生产断了联系（放锁失联）", True))
+        for fault, label, recorded in lost:
+            call = self._faulted(f"deploy：{label}", fault, ((fx.D, recorded),))
+            if call is None:
+                continue
+            if self._exit(call, EXIT_UNKNOWN, rule, "动过生产后什么都确认不了") and call.obj is not None:
+                if call.obj["touched"] is False:
+                    self._fail(rule, call.scenario, "线上已经换成目标版本，touched 不能是 false")
+                self._field(call, rule, None, "lock", "held")
+                self._check(call, rule, "lock_release", None)
+            self._effect(call, rule, live=fx.D, result=None, lock_free=False)
+            if self._lock_file(call.prod) is None:
+                self._fail("lock", call.scenario, "放锁时和生产断了联系，假生产里自己加的锁应当还在（交给人处理），却没有："
+                                                  "部署过程中没有真的占着锁")
+            self._after_loss(call)
+
+    def _held(self, call: Call, point: str | None = None) -> bool:
+        """等那次调用停到停顿点（它会在假生产里建 <停顿点>.waiting，默认停顿点就是注入名）。它先结束了、到期限、
+        或者先停在了别的还没放行的断点上，都算没停住。"""
+        point = point or call.fault
+        others = [p for p in BREAK_POINTS if p != point]
+        end = call._started + self.deadline
+        while time.monotonic() < end:
+            if (call.prod / f"{point}.waiting").exists():
+                return True
+            if call._proc is None or call._proc.poll() is not None:
+                return False
+            if [p for p in others if (call.prod / f"{p}.waiting").exists() and not (call.prod / f"{p}.resume").exists()]:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def _faulted(self, scenario: str, fault: str, states: tuple) -> Call | None:
+        """起一次带写路径注入的 deploy（新的假生产，线上是 L，没有记录），先证明注入按约定打下去了（规则 fault-hit）：
+        按顺序等它停在这个注入的每个断点上，核对停住那一刻假生产的样子（states 里每个断点一项：线上版本、这次的记录写了没有），
+        对上了才放行。没停到、错了序、停住时假生产不是那个样子，就是故障没触发：判红，返回 None，这个场景自己的断言
+        不再往下判（每次调用都核的通用规则和 deploy-effect 照常核）。断联的注入放行那一刻的快照记在 call.frozen 里，
+        由 _after_loss 在场景断言之后核。
+        断点标记是假传输写的，它证明的是「假传输按约定走到了这一步」：假传输是调用方仓库的测试设施，接线对不对由那个仓的
+        审查单独核。另外每个断点上都核部署锁还在、一直是同一把（规则 lock）。"""
+        points = {"switch_dropped": ("switch_dropped", "readback_dropped"), "readback_fail": ("readback_dropped",)}
+        call = self._start(scenario, ["deploy", self.fx.D], fault=fault)
+        first_lock, frozen = None, None
+        for point, (live, recorded) in zip(points.get(fault, (fault,)), states):
+            problem = ""
+            if not self._held(call, point):
+                problem = f"没有停在断点 {point} 上（假传输要在注入真正打下去的那一刻建 {point}.waiting、等 {point}.resume）"
+            else:
+                got, record = self._live_file(call.prod), self._record_file(call.prod)
+                early = [p for p in BREAK_POINTS if p != point and (call.prod / f"{p}.waiting").exists()
+                         and not (call.prod / f"{p}.resume").exists()]
+                if early:
+                    problem = f"断点 {point} 还没放行，{' '.join(early)} 的标记就已经出现了"
+                elif got != live:
+                    problem = f"停在断点 {point} 时，假生产里的线上版本应是 {live}，实际 {got or '读不出'}"
+                elif recorded and not (isinstance(record, dict) and record["sha"] == self.fx.D):
+                    problem = f"停在断点 {point} 时，这次的部署记录应已写成，实际{'没有' if record is ABSENT else '认不出'}"
+                elif not recorded and record is not ABSENT:
+                    problem = f"停在断点 {point} 时，还不该有部署记录，实际已经有了"
+            if problem:
+                self._fail("fault-hit", scenario, "故障没触发：" + problem)
+                for p in BREAK_POINTS:
+                    (call.prod / f"{p}.resume").touch()
+                self._finish(call)
+                return None
+            lock = self._lock_file(call.prod)
+            if not isinstance(lock, dict) or first_lock not in (None, lock):
+                shown = "不在" if lock is None else ("认不出" if lock is ABSENT else "换了一把")
+                self._fail("lock", scenario, f"停在断点 {point} 时部署锁{shown}：从加锁到放锁，这次部署要一直占着同一把锁")
+            first_lock = first_lock or (lock if isinstance(lock, dict) else None)
+            if point.startswith("lost_"):
+                call.frozen = self._snap(call.prod)
+            (call.prod / f"{point}.resume").touch()
+        return self._finish(call)
+
+    def _after_loss(self, call: Call) -> None:
+        """断联之后的读写、放锁都该失败：放行之后假生产不能再变。场景别的都对、只是断联后还被写了，就是断联没生效，
+        故障没触发（规则 fault-hit）；场景已经因为别的规则红了，多出来的写入算在那条毛病上，不重复报。"""
+        if call.frozen is None or [f for f in self.failures if f.scenario == call.scenario]:
+            return
+        if self._snap(call.prod) != call.frozen:
+            self._fail("fault-hit", call.scenario, "故障没触发：断联注入放行之后，假生产还被写了（断联之后的读写、放锁都应失败）")
+
+    def _interleaved(self, first_label: str, first_target: str, second_label: str, second_target: str,
+                     expect_live: str | None = None) -> None:
+        """两次部署交错，线上起初是 A：甲预检通过（读到线上是 A）、停在加锁前；乙趁机部署完；再放行甲。
+        甲拿到锁后必须在锁内重读线上：已经不是预检时读到的 A 了，拒绝，而且除了加锁放锁一个字节都不能写。
+        两种排法都要拒绝：甲的目标比乙旧（接着部署会把线上退回去），和甲的目标比乙新（目标仍是新线上的后代，
+        但部署的已经不是批准的那个区间）。带了 --expect-live 时，预检那一刻线上还是批准时那一版，live_expected 为 true。"""
+        fx, rule = self.fx, "stale-precheck"
+        args = ["deploy", first_target] + ([EXPECT_LIVE_FLAG, expect_live] if expect_live else [])
+        first = self._start(f"deploy 交错：{first_label}", args, live=fx.A, fault="hold_before_lock")
+        if not self._held(first):
+            self._finish(first)
+            self._fail(rule, first.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
+            return
+        second = self._call(f"deploy 交错：{second_label}", ["deploy", second_target], prod=first.prod)
+        self._exit(second, EXIT_OK, rule, "甲还没加锁，乙应当正常部署")
+        self._resume(first)
+        if self._refused_untouched(first, rule, "线上已经被乙换掉，不是甲预检时读到的那一版：甲在锁内重读后应当拒绝"):
+            self._field(first, rule, second_target, "live_sha")
+            self._check(first, rule, "live_unchanged", False)
+            if expect_live:
+                self._check(first, "expect-live", "live_expected", True)
+        if self._live_file(first.prod) != second_target:
+            self._fail(rule, first.scenario, "线上版本被甲覆盖了：乙部署的版本没留住")
+        record = self._record_file(first.prod)
+        if not (isinstance(record, dict) and record["sha"] == second_target and record["result"] == "deployed"):
+            self._fail(rule, first.scenario, "最近一条部署记录应是乙的 deployed")
+        if self._lock_file(first.prod) is not None:
+            self._fail("lock", first.scenario, "两次都结束了，锁还在")
+
+    def _interleaved_lock(self) -> None:
+        """部署进行中锁必须真的在：甲（目标 D）加完锁停住，这时假生产里要有写着持有人和时间的锁，乙的 plan、deploy
+        都被锁挡住、不动甲的锁；甲接着跑完成功、放掉锁。"""
+        fx, rule = self.fx, "lock"
+        first = self._start("deploy 占锁：甲（目标 D）加完锁停住", ["deploy", fx.D], fault="hold_after_lock")
+        if not self._held(first):
+            self._finish(first)
+            self._fail(rule, first.scenario, "没有停在加锁后（假传输要实现 hold_after_lock）")
+            return
+        lock = self._lock_file(first.prod)
+        if not isinstance(lock, dict):
+            self._fail(rule, first.scenario, "部署进行中，假生产里却没有写着持有人和时间的 lock 文件")
+        call = self._call("deploy 占锁：甲占着锁时乙 plan", ["plan", fx.D], prod=first.prod)
+        if self._exit(call, EXIT_REFUSED, rule, "甲占着锁"):
+            self._check(call, rule, "lock", False)
+        call = self._call("deploy 占锁：甲占着锁时乙 deploy", ["deploy", fx.D], prod=first.prod)
+        if self._refused_untouched(call, rule, "甲占着锁"):
+            self._check(call, rule, "lock", False)
+        if self._lock_file(first.prod) != lock:
+            self._fail(rule, call.scenario, "乙动了甲的锁")
+        self._resume(first)
+        self._exit(first, EXIT_OK, rule, "甲一直占着锁，接着跑应当部署成功")
+        self._effect(first, rule, live=fx.D, result="deployed")
+
+    def _contended_lock(self) -> None:
+        """两次部署都过了预检，只能有一个拿到锁：乙预检通过（那时锁空着）、停在加锁前；甲加完锁停住；放行乙。
+        乙这时去加锁必须失败并拒绝：加锁要原子，不能因为预检时看到锁空着就直接把锁写上。甲的锁原样不动；
+        再放行甲，甲部署成功。"""
+        fx, rule = self.fx, "lock"
+        second = self._start("deploy 抢锁：乙（目标 D）预检通过，停在加锁前", ["deploy", fx.D], fault="hold_before_lock")
+        if not self._held(second):
+            self._finish(second)
+            self._fail(rule, second.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
+            return
+        first = self._start("deploy 抢锁：甲（目标 D）加完锁停住", ["deploy", fx.D], prod=second.prod,
+                            fault="hold_after_lock")
+        if not self._held(first):
+            self._finish(first)
+            self._fail(rule, first.scenario, "没有停在加锁后（假传输要实现 hold_after_lock）")
+            self._resume(second)
+            return
+        lock = self._lock_file(first.prod)
+        self._resume(second)
+        if self._refused_untouched(second, rule, "甲已经占着锁，乙这时加锁应当失败"):
+            self._check(second, rule, "lock", False)
+            self._field(second, rule, True, "lock", "held")
+        if self._lock_file(first.prod) != lock or lock is None:
+            self._fail(rule, second.scenario, "甲还占着锁，锁文件却被乙改了或弄没了")
+        self._resume(first)
+        self._exit(first, EXIT_OK, rule, "甲一直占着锁，接着跑应当部署成功")
+        self._effect(first, rule, live=fx.D, result="deployed")
+
+    def _group_verify(self) -> None:
+        fx, rule = self.fx, "verify"
+        call = self._call("verify：线上就是要核的版本", ["verify", "immediate", fx.L])
+        if self._exit(call, EXIT_OK, rule, "线上版本和要核的一致"):
+            self._field(call, rule, "immediate", "phase")
+            self._field(call, rule, fx.L, "live_sha")
+            self._field(call, rule, fx.L, "target_sha")
+            self._check(call, rule, "live_sha", True)
+        call = self._call("verify：线上不是要核的版本", ["verify", "immediate", fx.D])
+        if self._exit(call, EXIT_REFUSED, rule, "线上版本和要核的不一致（不通过不能退出 0）"):
+            self._field(call, rule, "immediate", "phase")
+            self._field(call, rule, fx.L, "live_sha")
+            self._field(call, rule, fx.D, "target_sha")
+            self._check(call, rule, "live_sha", False)
+        for fault, label in (("read_fail", "碰生产就失败"), ("timeout", "碰生产就挂住")):
+            call = self._call(f"verify：注入 {fault}（{label}）", ["verify", "immediate", fx.L], fault=fault)
+            if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "读不到线上版本，结果未知"):
+                self._field(call, "unknown-on-fault", None, "live_sha")
+                self._field(call, rule, "immediate", "phase")
+                self._field(call, rule, fx.L, "target_sha")
+        call = self._call("verify：live_sha 写着 unknown", ["verify", "immediate", fx.L], live=b"unknown\n")
+        if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本认不出，结果未知"):
+            self._field(call, "unknown-on-fault", None, "live_sha")
+            self._field(call, rule, "immediate", "phase")
+            self._field(call, rule, fx.L, "target_sha")
+        for label, args in (("verify 不认识的阶段", ["verify", "no-such-phase", fx.L]),
+                            ("verify 不带 sha", ["verify", "immediate"]),
+                            ("verify 给的是短 sha", ["verify", "immediate", fx.L[:7]])):
+            self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")
+
+    def _group_has_migrations(self) -> None:
+        fx, rule = self.fx, "has-migrations"
+        call = self._call("has_migrations：区间里没有迁移", ["has_migrations", fx.L, fx.D])
+        if self._exit(call, EXIT_OK, rule, "区间里没有迁移"):
+            self._field(call, rule, fx.L, "base_sha")
+            self._field(call, rule, fx.D, "target_sha")
+            self._check(call, rule, "migrations", True)
+        call = self._call("has_migrations：生产连不上也照常判（它只看 git）", ["has_migrations", fx.L, fx.D],
+                          fault="read_fail")
+        if self._exit(call, EXIT_OK, rule, "has_migrations 不碰生产"):
+            self._field(call, rule, fx.L, "base_sha")
+            self._field(call, rule, fx.D, "target_sha")
+        cases = (("区间里有迁移", fx.L, fx.M), ("区间只有迁移那一个提交", fx.D, fx.M), ("迁移文件是中文名", fx.M, fx.N),
+                 ("迁移文件被挪出了迁移目录", fx.N, fx.R), ("已有的迁移文件被改了内容", fx.R, fx.E))
+        for label, base, head in cases:
+            call = self._call(f"has_migrations：{label}", ["has_migrations", base, head])
+            if self._exit(call, EXIT_REFUSED, "migrations", f"{label}（有迁移是退出 10，不是 0）"):
+                self._check(call, "migrations", "migrations", False)
+                self._field(call, rule, base, "base_sha")
+                self._field(call, rule, head, "target_sha")
+        for label, args in (("base 仓里没有", [fx.missing, fx.D]), ("head 仓里没有", [fx.L, fx.missing])):
+            call = self._call(f"has_migrations：{label}", ["has_migrations", *args])
+            if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "git 出错，判不出有没有迁移"):
+                self._check(call, "unknown-on-fault", "migrations", None)
+                self._field(call, rule, args[0], "base_sha")
+                self._field(call, rule, args[1], "target_sha")
+        for label, args in (("has_migrations 只给一个 sha", ["has_migrations", fx.L]),
+                            ("has_migrations 给的是分支名", ["has_migrations", fx.L, fx.default_branch])):
             self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")
 
 
@@ -994,6 +1777,10 @@ def _report(checker: Checker, summary: bool) -> None:
     for scenario in checker.scenarios:
         print(f"{'FAIL' if scenario in failed else 'ok  '} {scenario}")
     print()
+    stopped = (f"前面已经有不符合契约的地方，停在「{checker.stopped}」：这一条和后面的 deploy 都没发。"
+               if checker.stopped else "")
+    if stopped:
+        print(stopped)
     if checker.failures:
         print(f"不符合 {CONTRACT} 契约的地方（{len(checker.failures)} 条，方括号里是规则名，见 docs/deploy-v1.md）：")
         for failure in checker.failures:
@@ -1007,6 +1794,7 @@ def _report(checker: Checker, summary: bool) -> None:
     if checker.failures:
         lines += [f"**不符合契约 {len(checker.failures)} 条：**", "", "| 规则 | 场景 | 说明 |", "|---|---|---|"]
         lines += [f"| {f.rule} | {_cell(f.scenario)} | {_cell(f.message)} |" for f in checker.failures]
+        lines += ["", stopped] if stopped else []
     else:
         lines.append("全部通过。")
     with open(path, "a", encoding="utf-8") as f:
@@ -1020,21 +1808,29 @@ def _cell(text: str) -> str:
 def _cmd_run(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve()
     command = (cwd / args.command).resolve()
-    groups = tuple(args.groups.replace(",", " ").split())
+    sandboxed = bool(args.sandbox_image)
+    allowed = SANDBOX_GROUPS if sandboxed else GROUPS
+    groups = tuple((args.groups if args.groups is not None else " ".join(allowed)).replace(",", " ").split())
     try:
-        require_hosted_runner()
+        if not sandboxed:
+            require_hosted_runner()
         if not cwd.is_dir():
             raise SetupError(f"工作目录不存在：{cwd}")
         if not command.is_file():
             raise SetupError(f"被测命令不存在：{command}")
         if not os.access(command, os.X_OK):
             raise SetupError(f"被测命令没有可执行位：{command}")
-        unknown = [g for g in groups if g not in GROUPS]
+        writes = [g for g in groups if g in WRITE_OPS]
+        if writes and not sandboxed:
+            raise SetupError(f"写路径的测试组（{' '.join(writes)}）只在隔离容器里跑：加上 --sandbox-image")
+        unknown = [g for g in groups if g not in allowed]
         if unknown or not groups:
-            raise SetupError(f"测试组只能是 {' '.join(GROUPS)}，给的是：{args.groups!r}")
+            raise SetupError(f"测试组只能是 {' '.join(allowed)}，给的是：{args.groups!r}")
         if not args.op_timeout > 0:
             raise SetupError("--op-timeout 要是正数（秒）")
-        checker = Checker(command, cwd, deadline=args.op_timeout, migration_path=args.migration_path, groups=groups)
+        sandbox = Sandbox(args.sandbox_image, Sandbox.source_root_of(cwd)) if sandboxed else None
+        checker = Checker(command, cwd, deadline=args.op_timeout, migration_path=args.migration_path, groups=groups,
+                          sandbox=sandbox)
         checker.run()
     except SetupError as e:
         print(f"契约测试没跑成：{e}", file=sys.stderr)
@@ -1068,10 +1864,15 @@ def main(argv: list | None = None) -> int:
         stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=f"{CONTRACT} 部署契约测试")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    run = sub.add_parser("run", help="对一个被测命令跑契约测试（只在 GitHub 托管机上）")
+    run = sub.add_parser("run", help="对一个被测命令跑契约测试（不给 --sandbox-image 时只在 GitHub 托管机上、只跑只读的组）")
     run.add_argument("--command", required=True, help="被测命令的路径（相对 --cwd，要有可执行位）")
     run.add_argument("--cwd", default=".", help="跑被测命令的工作目录")
-    run.add_argument("--groups", default=" ".join(GROUPS), help=f"要跑的测试组，空格或逗号隔开（默认全部：{' '.join(GROUPS)}）")
+    run.add_argument("--groups", default=None,
+                     help=f"要跑的测试组，空格或逗号隔开（默认全部：{' '.join(SANDBOX_GROUPS)}；"
+                          f"不给 --sandbox-image 时只有 {' '.join(GROUPS)}）")
+    run.add_argument("--sandbox-image", default="",
+                     help=f"隔离容器的镜像（用 .github/scripts/{SANDBOX_DOCKERFILE.name} 建）。给了就每次调用都在断网、"
+                          "没有凭据的容器里跑，写路径的组也能跑")
     run.add_argument("--migration-path", default=DEFAULT_MIGRATION_PATH,
                      help="夹具仓里那个「带迁移的提交」新增的文件路径，要落在被测仓判迁移的规则里")
     run.add_argument("--op-timeout", type=float, default=DEFAULT_DEADLINE, help="每次调用的期限（秒）")

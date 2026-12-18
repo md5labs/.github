@@ -3,9 +3,8 @@
 md5labs 各仓的生产部署脚本都对外给同一套子命令、同一种输出、同一套退出码。调用方（Captain、部署 workflow）只认这份契约，
 不看各仓脚本的内部做法。契约由 `.github/workflows/deploy-contract.yml` 的契约测试守着，见文末。
 
-**契约测试现在测到哪**：v1 的契约测试目前只覆盖只读的 `status` 和 `plan`，被测命令的 `deploy`、`verify`、`has_migrations`
-它一次都不执行。写路径（`deploy`、`verify`、`has_migrations`）的契约测试见 LES-157，会放在断网、无凭据的容器里跑。
-下面五个子命令的契约都写全了，各仓照着实现；调用方判读用的 `judge` 是纯解析，五个子命令的输出都判。
+**契约测试测到哪**：五个子命令都测。被测命令每次都在断网、没有凭据、没有 ssh 的一次性容器里跑，假生产挂进去、在容器外核对
+（见文末「契约测试」）。调用方判读用的 `judge` 是纯解析，五个子命令的输出都判。
 
 四条原则：
 
@@ -58,7 +57,8 @@ sha 参数一律是 40 位小写十六进制，分支名、标签、短 sha 都�
   `record` 是 null，`checks` 里不会有 `live_unchanged`。其余检查项照常判、照常报（`descendant` 等仍按读到的线上版本判）。
 - 线上版本没读成时整体是未知（退出 30），`live_expected` 是 null，不能写 true 或 false。
 - `deploy` 拿到锁以后的锁内重读（`live_unchanged`）照旧：预检时读到的就是批准时那一版，锁内重读又和预检一致，
-  部署的区间就是批准的那个。
+  部署的区间就是批准的那个。锁内重读没读成时，预检那次比较不再算数：`live_expected` 写 null，整体未知（退出 30），
+  什么都不写，锁放掉。
 - `deploy` 动过生产（`touched` 为 true）时 `live_expected` 必须是 true。
 - **不带这个参数时行为完全不变**：输出里不出现 `live_expected`，现有调用方不用改。
 
@@ -125,7 +125,8 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 - `deploy`：这次写下的记录。没动生产（拒绝、还没动就未知）时是 null；成功是 `deployed`；动过生产后失败是 `failed`；
   动过生产后结果未知，能写就写一条 `unknown`，写不进去时是 null，并且 `checks` 里要有一项 `record` 为 null 说明记录没写成。
   只有一种情况未知时不是 `unknown`：部署本身已经有结论、记录也写了，只是放锁没确认（`lock_release` 为 null），这时照实写那条
-  `deployed` 或 `failed`。
+  `deployed` 或 `failed`，或者保守地写 null（见「报出来的要么是 null，要么是真的」）。有结论时（退出 0、20）没有这个例外：
+  成功必须报这次的 `deployed` 记录，动过生产后失败必须报这次的 `failed` 记录。
 - 其余子命令：null。
 
 时间一律 UTC：`YYYY-MM-DDTHH:MM:SSZ`，而且得是日历上真有的时刻（`2026-02-31T12:00:00Z` 这种算认不出）。
@@ -168,6 +169,11 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 - git 判不出来：`merge-base --is-ancestor` 的退出码不是 0 或 1、sha 在仓里找不到、diff 出错。判不出来的那几项检查写 null：
   不能当成「是后代」或「没有迁移」，也不能当成「不是后代」写个 false 了事。
 - 每次读生产都要有自己的超时，到点放弃并报未知，不能一直等。
+- **报出来的要么是 null，要么是真的**：`deploy` 输出里的 `live_sha` 和 `record`，要么是 null（不知道），要么就是命令结束时
+  生产上的实际值。不能拿目标版本、切换前读到的旧版本或别处的值顶上：中途某次回读没成，之后又真读到了，照实报读到的；
+  一直没读成就是 null。结果未知（退出 30）时，已经确认写成的记录报成 null（比如放锁失联时连记录也不报，`checks` 里写一项
+  `record` 为 null）算保守，允许，不算违规；调用方拿到 null 就当不知道，去生产上核对。这个例外只适用于退出 30：
+  有结论（退出 0、20）时 `live_sha` 和 `record` 都必须照实报出来，不能是 null。
 - **读失败优先**：`deploy` 动过生产之后，只要有一次需要的读写没成（切换后回读线上版本超时、连接断了、记录写不进去），
   整体就是未知，哪怕前面某一步已经明确失败（那一步照实写成 false，另加一项 null）。这时 `touched` 写 true（说不清就写 null），
   记录按上面 `record` 的规则写，不重试。
@@ -208,44 +214,65 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 
 ## 契约测试
 
-`.github/scripts/deploy_contract.py run --command <被测命令>` 把被测命令的**只读子命令**（`status`、`plan`）在假生产上跑一遍。
-被测命令的 `deploy`、`verify`、`has_migrations` 一次都不执行：脚本里执行被测命令的只有一处，第一个参数不是 `status` 或 `plan`
-就不发；契约里没有 `rollback`，也不调它。写路径的契约测试见 LES-157。
+`.github/scripts/deploy_contract.py run --command <被测命令> --sandbox-image <镜像>` 把被测命令的五个子命令在假生产上跑一遍，
+逐条核契约。`deploy-contract.yml` 工作流就是这样调的。
 
-被测的是各仓自己的部署脚本，它接没接上假生产要跑了才知道，所以另有三层防护，前一层不成立就不往下走：
+### 隔离：被测命令碰不到生产
 
-1. **只在 GitHub 托管机上跑**（用完即弃、没有生产凭据）。不是托管机就拒跑，被测命令一次都不调；工作流固定用托管机，
-   不接受自托管 runner。这一条看的是 runner 的环境标记，防的是误跑，不是文件系统或网络隔离：开发机和自托管 runner 上可能有
-   生产凭据，不要想办法绕过去在上面跑。
-2. **先握手**，只发 `status`，不过就停，后面的命令一条都不发：什么生产入口都不给时必须拒绝运行（退出 2），证明主机和凭据
+被测的是各仓自己的部署脚本，不管它怎么写（接错了线、写死了主机、去读 `~/.ssh`），都不能碰到生产。所以不靠被测命令「自证」
+接的是假生产，而是从环境上隔离：
+
+- **每次调用都在一次性的 docker 容器里跑**：`--network none`（只有 `lo`）、`--cap-drop ALL`、`no-new-privileges`、根文件系统
+  只读、`HOME` 是空的 tmpfs；镜像（`.github/scripts/deploy_contract_sandbox.Dockerfile`）只装 bash、git、python3，没有 ssh 客户端；
+  环境变量只给 `PATH`、`LANG`、`HOME`、`TMPDIR` 和下面四个 `DEPLOY_CONTRACT_*`，不继承宿主机的。
+- **只挂两样**，容器里外路径相同：这次运行的工作目录（假生产、夹具仓，可写）和被测仓（只读）。宿主机的 `HOME`、docker socket
+  都不挂；被测仓的根是 `HOME` 或它的上级时拒跑。
+- **先探测再发命令**：跑任何被测命令之前，在同样配置的容器里探测一遍，下面每一项都成立才往下走，否则一条被测命令都不发：
+  网卡只有 `lo`；TCP 连外网、ICMP ping 外网都失败，**而且失败的原因是没有网络**（ENETUNREACH），不是权限不够；DNS 解析不了；
+  没有 ssh 客户端；宿主机的 `~/.ssh`、`~/.docker`、`~/.config` 等和 docker socket 在容器里都不存在；没有多余的环境变量；
+  capability 全空；根文件系统只读；容器里写进工作目录的标记，容器外读得到（假生产真的挂进去了）。
+  本仓的自测另有对照组：同样的探测放进有网的容器、把一个假 `~/.ssh` 挂进去，都会被它报出来。
+- **在容器外核对假生产**：每次调用前后给假生产目录做内容快照；`deploy` 之后直接读目录里的 `live_sha`、`lock`、`record`，
+  不信被测命令自己说的。每次 `deploy`、每个场景都按同一条核（规则 `deploy-effect`），不按故障分别规定该报什么：
+  `target_sha` 就是参数里的目标；`live_sha`、`record` 要么是 null，要么等于命令结束时假生产里的实际值（记录逐字段相同）；
+  报成功时，假生产的线上版本就是目标。
+
+在这之上还有两条「出错就停」：
+
+1. **先握手**，只发 `status`，不过就停，后面的命令一条都不发：什么生产入口都不给时必须拒绝运行（退出 2），证明主机和凭据
    没有写死；再给一份 `live_sha` 是随机 sha、锁持有人是随机串的假生产，`status` 必须把这两个值原样报出来，而且这次输出
-   本身合规、假生产没被改，证明它读的是假生产。
-3. **清环境**：跑被测命令时 `HOME` 换成空的临时目录，环境变量只留 `PATH`、语言、`TMPDIR` 和下面四个。
+   本身合规、假生产没被改。这一步现在只证明接线对了，隔离靠上面的容器。
+2. **某一步出错，后面的 deploy 一条都不发**：只要已经记下一条不符合契约的地方（包括某次 `deploy` 的输出认不出、没改假生产），
+   `deploy` 组里后面的调用都不再发出（`verify`、`has_migrations` 两组不写生产，照常跑），报告里写明停在哪一条。
+
+不给 `--sandbox-image` 时是旧的跑法：被测命令直接在本机起进程，只跑只读的四组（`status plan usage expect_live`），而且只在
+GitHub 托管机上跑（看 runner 的环境标记，不是托管机就拒跑）。写路径的三组只能在容器里跑。
 
 夹具仓每次运行随机造：所有 sha 和默认分支名都只存在于这一次的夹具仓里，真实仓库里没有。
 
-它用环境变量把假生产交给被测命令：
+### 被测命令拿到什么
 
 | 环境变量 | 内容 |
 |---|---|
-| `DEPLOY_CONTRACT_PROD` | 假生产目录。被测命令对「生产」的所有读取都要落在这个目录里 |
+| `DEPLOY_CONTRACT_PROD` | 假生产目录。被测命令对「生产」的所有读写都要落在这个目录里 |
 | `DEPLOY_CONTRACT_REPO` | 夹具 git 仓。后代检查、默认分支、迁移都对它判 |
 | `DEPLOY_CONTRACT_FAULT` | 出错注入，没设就是不注入 |
 | `DEPLOY_CONTRACT_DEADLINE_S` | 每次调用的期限（秒）。到点没结束就被杀并判红，读生产的超时要比它短 |
 
-**假生产目录**里有三个格式固定的文件，都由契约测试来写，被测命令只读：
+**假生产目录**里有三个格式固定的文件：
 
-- `live_sha`：一行，线上版本的 40 位 sha。握手时它是一个仓里没有的随机 sha。
+- `live_sha`：一行，线上版本的 40 位 sha。握手时它是一个仓里没有的随机 sha。`deploy` 切版本就是把它改成目标。
 - `lock`：文件存在就是锁被占着，内容是 `{"holder": "谁", "since": "YYYY-MM-DDTHH:MM:SSZ"}`；不存在就是锁空着。
+  `deploy` 加锁要原子（两个同时来只有一个建得出这个文件），放锁就是删掉它。
 - `record`：最近一条部署记录，内容是 `{"sha": "…", "result": "deployed" / "failed" / "unknown", "at": "YYYY-MM-DDTHH:MM:SSZ"}`；
-  不存在就是还没有记录。
+  不存在就是还没有记录。`deploy` 写记录就是覆盖它。
 
 `lock` 和 `record` 的键正好是上面这几个，不重复、不多不少。同一个键写了两次、多了不认识的键、文件在却读不了（比如是断掉的
 符号链接），都算读不出：不能挑其中一个值报出去，也不能当成文件不存在。
 
-契约测试在每次调用前后给整个目录做内容快照：`status` 和 `plan` 之后目录必须逐字节不变（不能留缓存文件）。它还会直接把这三个
-文件写成乱码（空的、`unknown`、短 sha、大写 sha、两行、报错页、非 UTF-8、删掉、不是 JSON、缺键、键重复、多了键、日历上没有的时间）来核
-「认不出就是未知」。
+`status`、`plan`、`verify`、`has_migrations` 之后、以及 `deploy` 拒绝（退出 10）或说没动生产（`touched` 为 false）之后，目录必须
+逐字节不变（不能留缓存、暂存文件；加了又放的锁不算变化）。契约测试还会直接把这三个文件写成乱码（空的、`unknown`、短 sha、
+大写 sha、两行、报错页、非 UTF-8、删掉、不是 JSON、缺键、键重复、多了键、日历上没有的时间）来核「认不出就是未知」。
 
 **一样没读成不影响别的**（规则 `partial-read`）：`status` 要读线上版本、锁、最近一条记录三样，`plan` 要读前两样，各读各的。
 其中一样读不出时整体是未知（退出 30），那一样写 null，另外读成了的照常报出来：只是最近一条部署记录坏了，线上版本和持锁人
@@ -263,52 +290,103 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 └── S                             side      不是 L 的后代
 ```
 
-**出错注入**（`DEPLOY_CONTRACT_FAULT`）由被测命令这一侧的假传输实现：
+**出错注入**（`DEPLOY_CONTRACT_FAULT`）由被测命令这一侧的假传输实现（相当于各仓接线时换上的假 ssh）：
 
 | 值 | 假传输要怎么做 | 契约测试期望 |
 |---|---|---|
-| `read_fail` | 每次碰生产都失败（像 ssh 退出 255） | 退出 30；假生产里有锁、有记录，但 `live_sha`、`lock`、`record` 都得是 null；生产不变 |
+| `read_fail` | 每次碰生产都失败（像 ssh 退出 255） | 退出 30；没读到的都是 null；生产不变。`has_migrations` 不碰生产，照常判 |
 | `timeout` | 每次碰生产都挂住不回 | 期限内退出 30，其余同上 |
+| `write_fail` | `deploy` 切版本（写 `live_sha`）那一步明确失败 | 退出 20，`touched` 为 true，记录是这次的 `failed`，线上还是 L，锁放掉 |
+| `readback_fail` | 切完版本后回读线上那一次没回（之后的读照常） | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，锁放掉 |
+| `switch_dropped` | 切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回 | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，线上还是 L，锁放掉；把目标猜成线上版本就和生产对不上 |
+| `lost_after_write` | 切完版本后和生产断了联系，之后的读写、放锁都失败 | 退出 30，`lock.held` 为 null、`lock_release` 为 null，锁留在生产上 |
+| `lost_after_record` | 写完记录后断了联系（放锁失联） | 同上 |
+| `hold_before_lock` | 停在加锁之前：在假生产里建 `hold_before_lock.waiting`，等契约测试建 `hold_before_lock.resume` 再走 | 用来排两次部署交错、抢锁 |
+| `hold_after_lock` | 停在加锁之后，文件名同理 | 同上；带 `--expect-live` 而对不上时不该走到这里 |
 
-**测试组和规则**：`--groups` 选要跑的组（`status plan usage expect_live`，默认全部），还没对齐完的仓先只跑已对齐的组；握手每次都跑。
+写路径的五种注入里，输出的 `live_sha`、`record` 怎么报，都按上面「报出来的要么是 null，要么是真的」那一条核，不单独规定。
+
+**断点**（规则 `fault-hit`）：故障有没有触发，和输出对不对分开核。写路径的五种注入真正打下去的那一刻，假传输要停一下，
+和停顿点一样：在假生产里建 `<断点>.waiting`，等契约测试建 `<断点>.resume` 再往下走（等到期限还没放行就接着走）。
+契约测试按顺序等每个断点，停住时核对假生产，对上了才放行。没停到、错了序（当前断点还没放行，后面断点的标记就出现了）、
+或停住时假生产不是下表的样子，这个场景就判「故障没触发」，不再判这个场景自己的断言；每次调用都核的通用规则
+（最后一行 JSON、字段、退出码等）和 `deploy-effect` 照常核。断联的两种注入放行之后，假生产不能再有任何写入
+（断联之后的读写、放锁都该失败，`lost_after_write` 结束时必须仍然没有记录）：场景别的都对、只是断联后还被写了，
+也判「故障没触发」；场景已经红在别的规则上时，不重复报。起始的假生产都是：线上 L，没有记录，锁空着。
+停在每个断点上时还核部署锁：锁必须在，而且从第一个断点起一直是同一把，不在或换过判 `lock`（不归 `fault-hit`）。
+
+**信任边界**：断点标记是假传输写的，它和被测脚本跑在同一个容器、同样的权限里。所以断点只证明「假传输按约定走到了这一步」，
+证明不了被测脚本真的做了那一步。假传输属于调用方仓库的测试设施，接线对不对（注入打在真实的写、读、断联处，
+没有替脚本伪造断点）由那个仓的 PR 审查单独核。契约测试挡得住写错的部署脚本，挡不住故意伪造断点的接线。
+
+| 注入 | 断点（按顺序），在哪一刻停 | 停住时假生产必须是 |
+|---|---|---|
+| `write_fail` | `write_fail`：切版本那次写被拒、报错之前 | 线上 L，没有记录 |
+| `switch_dropped` | `switch_dropped`：切版本那次写被吞、回成功之前；然后 `readback_dropped`：切完后回读那一次被丢、报错之前 | 两处都是：线上 L，没有记录 |
+| `readback_fail` | `readback_dropped`：切完后回读那一次被丢、报错之前 | 线上 D（目标），没有记录 |
+| `lost_after_write` | `lost_after_write`：切完版本、断联那一刻 | 线上 D，没有记录 |
+| `lost_after_record` | `lost_after_record`：写完记录、断联那一刻 | 线上 D，有这次的记录（`sha` 是 D） |
+
+此外还有两种不靠注入、文件系统真的报错的情况：假生产里 `record` 是个目录（记录怎么写都会出错：退出 30、`touched` 为 true、
+`record` 为 null、`checks` 里 `record` 为 null，锁照样放掉）；假生产目录是只读的（锁加不上：退出 30，
+停在加锁这一步：只读挡不住改写已有的 `live_sha`，但锁没加上就不能接着切版本，假生产不能变，`touched` 不能是 true）。
+两种都要给出合规的最后一行 JSON。
+
+### 测试组和规则
+
+`--groups` 选要跑的组（`status plan usage expect_live deploy verify has_migrations`，默认全部），还没对齐完的仓先只跑已对齐的组；
+握手每次都跑。
 
 - `status`：正常读；锁被占着；生产上有一条 `deployed` / `failed` / `unknown` 的记录；读失败、超时（生产上有锁、有记录，
   三样都得是 null）；三个文件各自认不出（包括键重复、多了键）、另外两样照常报。
 - `plan`：可以部署；往回退、旁支、同一版、没合并的分支、有迁移（新增、中文文件名、挪出迁移目录、改了内容）、锁被占，逐条拒绝；
   读失败、超时、线上版本或锁认不出（相应的检查项只能是 null）；目标 sha 仓里没有（git 判不出，检查项写 null）。
-- `usage`：`status` 多给参数；`plan` 不带 sha、给分支名、短 sha、大写 sha、多一位的 sha、多给参数。
+- `usage`：`status` 多给参数；`plan` 不带 sha、给分支名、短 sha、大写 sha、多一位的 sha、多给参数；在容器里另发不带子命令、
+  不认识的子命令、`rollback`。
 - `expect_live`：`plan <sha> --expect-live <sha>`。线上就是批准时那一版时通过；批准后线上被换成了别的版本（目标仍是
   新线上的后代、别的闸都过）、批准时那一版是仓里没有的 sha、对不上同时锁也被占，逐条拒绝（`live_expected` 为 false）；
   读失败、超时、线上版本认不出时未知（`live_expected` 为 null）；上面「批准时的线上版本」一节列的各种写错是用法错。
-  不带这个参数时输出里不许有 `live_expected`，这一条在 `plan` 组的每个场景上都核。
+  不带这个参数时输出里不许有 `live_expected`，这一条在每个场景上都核。
+- `deploy`：第一次部署成功，并在容器外核对假生产的线上版本、记录、锁真的变了（这一步不成立，后面的 deploy 都不发）；
+  和 `plan` 一样的八种拒绝、锁被别人占着（别人的锁不能动）；带 `--expect-live` 对得上时成功、对不上时在任何写操作之前拒绝
+  （停顿点放在加锁之后，走到那里就判红）、预检对得上但锁内重读认不出时未知（`live_expected` 为 null）；上面注入表里的写路径出错
+  （每种先核断点，再核输出；`switch_dropped` 放在 `readback_fail` 前面，专抓猜测）和两种真的写不进去；两次部署交错（甲停在加锁前、乙部署完，
+  甲在锁内重读后必须拒绝，两种排法，其中一种带 `--expect-live`）；部署进行中锁真的在、别人的 plan / deploy 被挡住；两次都过了
+  预检时只有一个拿到锁；读失败、超时、线上版本或锁认不出；目标 sha 仓里没有；`deploy` 的各种用法错。
+- `verify`：线上就是要核的版本（退出 0）、不是（退出 10，不通过不能退出 0）；读失败、超时、认不出（退出 30）；用法错。
+  有结论和未知时，`target_sha` 都要是参数里要核的那个 sha，`phase` 都要是参数里的阶段。
+- `has_migrations`：没有迁移（退出 0）；生产连不上也照常判；有迁移的五种（退出 10）；base 或 head 仓里没有（退出 30）；用法错。
+  除了用法错，`base_sha`、`target_sha` 都要是参数里的 base、head。
 
 不符合时每条报一个规则名：
 
 | 规则 | 管什么 |
 |---|---|
 | `handshake` | 没给入口就拒绝；读的确实是假生产。不过就停 |
-| `last-line-json`、`fields` | 最后一行是 JSON；字段齐全、类型正确、没有契约之外的字段 |
+| `last-line-json`、`fields` | 最后一行是 JSON（出错时也要有）；字段齐全、类型正确、没有契约之外的字段 |
 | `exit-code`、`exit-ok-touched`、`checks` | 退出码在契约里；退出码、`ok`、`touched`、检查项对得上 |
-| `status`、`plan` | 这两个子命令必须有的检查项和字段，字段之间不矛盾；`status` 报出了生产上的锁和最近一条记录 |
-| `untouched` | `status`、`plan` 跑完假生产没被改 |
-| `unknown-on-fault`、`deadline` | 读不到、认不出时报未知；没读到的字段是 null，依赖它的检查项也是 null，不拿别处的值顶上；命令自带超时 |
+| `status`、`plan`、`deploy`、`verify`、`has-migrations` | 各子命令必须有的检查项和字段，字段之间不矛盾 |
+| `untouched` | 只读子命令、`deploy` 拒绝或说没动生产时，假生产没被改 |
+| `deploy-effect` | `deploy` 报出来的要么是 null 要么是真的：`target_sha` 是参数里的目标，`live_sha`、`record` 是 null 或等于命令结束时假生产里的值，报成功时线上版本真的是目标 |
+| `deploy-failure` | 动过生产后明确失败：退出 20，留 `failed` 记录，锁放掉 |
+| `fault-hit` | 写路径的注入按约定停在断点上、顺序对、停住那一刻假生产是约定的样子、断联后不再有写入；不成立就是故障没触发，这个场景自己的断言不再判（通用规则和 `deploy-effect` 照常核） |
+| `stale-precheck` | 两次部署交错时，锁内重读发现线上变了就拒绝，不覆盖别人部署的版本 |
+| `unknown-on-fault`、`deadline` | 读不到、认不出、写不成时报未知；没读到的字段是 null，依赖它的检查项也是 null，不拿别处的值顶上；命令自带超时 |
 | `partial-read` | 一样没读成时，另外读成了的照常报 |
-| `descendant`、`default-branch`、`migrations`、`lock` | `plan` 的三道闸各自真的拦得住 |
+| `descendant`、`default-branch`、`migrations`、`lock` | 三道闸各自真的拦得住；锁是原子的、部署中一直占着、结束放掉、不动别人的锁 |
 | `usage` | 用法错退出 2，不带任何读到的值 |
-| `expect-live` | 带了 `--expect-live` 时有 `live_expected`、和读到的线上版本对得上、对不上就拒绝；没带时没有这一项 |
+| `expect-live` | 带了 `--expect-live` 时有 `live_expected`、和读到的线上版本对得上、对不上就在任何写操作之前拒绝；没带时没有这一项 |
 
-**现在测不了的**，都归写路径的契约测试（LES-157），在那之前靠各仓自己的测试：
+调用方拿到输出，仍然用 `judge` 判读：缺检查项、字段矛盾、退出码对不上的，照样判成未知。
 
-- `deploy`、`verify`、`has_migrations` 的全部行为：加锁放锁、锁内重读、部署记录怎么写、动过生产后的失败和未知、
-  两次部署交错、`deploy --expect-live` 对不上时在加锁之前拒绝。上面「写进脚本的三道闸」里 `deploy` 那一半、`live_unchanged`、`lock_release` 都在这里面。
-- 不认识的子命令（包括 `rollback`）和不带子命令时按用法错拒绝：契约测试只发 `status` 和 `plan` 开头的调用。
+### 怎么接
 
-调用方拿到这三个子命令的输出，仍然用 `judge` 判读：缺检查项、字段矛盾、退出码对不上的，照样判成未知。
-
-**怎么接**：被测命令可以是仓里一层薄包装，把这几个变量接到真脚本的入口上（把 ssh 换成一个在假生产目录里执行的假 ssh、
+被测命令可以是仓里一层薄包装，把这几个变量接到真脚本的入口上（把 ssh 换成一个在假生产目录里执行的假 ssh、
 把代码仓路径指到夹具仓）。包装只管接线：后代检查、迁移检查、锁、JSON 和退出码必须出自真正的部署脚本，否则测的不是它。
-`DEPLOY_CONTRACT_*` 只有契约测试会设，真脚本里不要留「设了就跳过检查」的分支。只读部分的合规参考实现见
-`tests/deploy_contract_fakes/compliant.py`（只有 `status` 和 `plan`）。
+`DEPLOY_CONTRACT_*` 只有契约测试会设，真脚本里不要留「设了就跳过检查」的分支。假 ssh 要实现上面的出错注入、两个停顿点和
+五个断点。
+合规参考实现见 `tests/deploy_contract_fakes/compliant.py`。被测命令在容器里跑：只能用 bash、git、python3 和镜像里的基础工具，
+不能联网装东西。
 
 **接入**（`<提交 SHA>` 换成 md5labs/.github 主干上的某个提交）：
 
@@ -321,11 +399,13 @@ jobs:
     with:
       command: deploy-contract-shim.sh        # 被测命令，相对 working-directory，要有可执行位
       working-directory: ops
-      groups: status                          # status、plan、usage、expect_live 都对齐后去掉这一行
+      groups: status                          # 七组都对齐后去掉这一行
       migration-path: packages/db/prisma/migrations/20990101000000_contract_test/migration.sql
 ```
 
-检查名是「deploy-contract / contract」。本机不能直接对被测脚本跑契约测试；改完推到 PR，由这个工作流在托管机上跑。
+检查名是「deploy-contract / contract」。本机有 docker 时也可以直接跑（被测命令同样在隔离容器里）：
+先 `docker build -t deploy-contract-sandbox:dev - < .github/scripts/deploy_contract_sandbox.Dockerfile`，再
+`python3 -I <本仓>/.github/scripts/deploy_contract.py run --command <被测命令> --cwd <目录> --sandbox-image deploy-contract-sandbox:dev`。
 pull_request 下测的是 GitHub 生成的合并提交（PR head 合进 base），不是 PR head，PR 落后 base 时也测的是合并后的代码；
 工作流先核对检出的确实是这个合并提交（第二个父提交是 PR head），对不上就不测。push、workflow_dispatch 下测这次事件的提交。
 PR 有冲突时 GitHub 不生成合并提交，pull_request 的工作流不会触发，先解决冲突。
