@@ -43,7 +43,7 @@
 #
 # 各仓的调用文件写法：
 #   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、
-#       每周 schedule：周日 UTC 18:00 前后、避开整点（例如 cron '17 18 * * 0'，即北京周一 02:00，周一 09:00 的周检能看到结果）
+#       每周 schedule：周日 UTC 18:00 前后、避开整点（例如 cron '17 18 * * 0'，即北京周一 02:17，周一 09:00 的周检能看到结果）
 #   concurrency 只取消 PR 上的旧运行：cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 #   （推送上的运行要跑完，被取消的那次推送的新依赖不会再有人查）
 #   jobs.security.uses: md5labs/.github/.github/workflows/security.yml@<提交 SHA>
