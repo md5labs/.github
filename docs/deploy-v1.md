@@ -62,8 +62,10 @@ sha 参数一律是 40 位小写十六进制，分支名、标签、短 sha 都�
 - `deploy` 动过生产（`touched` 为 true）时 `live_expected` 必须是 true。
 - **不带这个参数时行为完全不变**：输出里不出现 `live_expected`，现有调用方不用改。
 
-调用方判读时把同一个值交给 `judge`（`--expect-live <sha>`）：带了却没有 `live_expected`、它和读到的线上版本对不上、
-对不上还加了锁或动了生产，都判成未知；没带却出现了 `live_expected`，也判成未知。
+调用方判读时把同一个值交给 `judge`（`--expect-live <sha>`，只能给一次，要是 40 位小写 sha，否则判读本身就是用法错或未知）：
+带了却没有 `live_expected`、它和读到的线上版本对不上、对不上还加了锁（有 `live_unchanged` 或 `lock_release`）或动了生产，
+都判成未知；带了参数，拿到的却不是 `plan` / `deploy` 的结果（用法错除外），说明这次输出没核过批准时的线上版本，也判成未知；
+没带却出现了 `live_expected`，也判成未知。
 
 ## 输出：最后一行 JSON
 

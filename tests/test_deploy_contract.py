@@ -618,7 +618,19 @@ class ExpectLiveTest(unittest.TestCase):
             "verify 带了 live_expected": (valid(op="verify", live_sha=SHA_B, phase="immediate", lock=NO_LOCK,
                                                checks=[{"name": "live_sha", "ok": True, "detail": ""}]
                                                + self.expected(True)), 0, e),
+            "deploy 对不上却报了放锁（lock_release 为 true，没有 live_unchanged）": change(
+                "deploy 预检时线上不是批准时那一版",
+                checks=guards() + self.expected(False) + [{"name": "lock_release", "ok": True, "detail": ""}]),
+            "deploy 对不上，放锁没确认（lock_release 为 null）": (
+                valid(op="deploy", ok=None, touched=None, phase="lock", lock=NO_LOCK,
+                      checks=guards() + self.expected(False) + [{"name": "lock_release", "ok": None, "detail": ""}]),
+                30, o),
         }
+        # 带了 --expect-live 的调用只会是 plan、deploy：拿别的子命令的成功输出来判（传错了结果文件），这次输出根本没核过
+        # 批准时的线上版本，不能判成功
+        for name, (obj, code) in by_op().items():
+            if obj["op"] not in dc.EXPECT_LIVE_OPS and code != dc.EXIT_USAGE:
+                cases[f"带了 --expect-live，拿到的却是 {name}"] = (obj, code, e)
         for name, (obj, code, expect) in cases.items():
             with self.subTest(name):
                 self.assertEqual(dc.shape_problems(obj), [], "用例本身的形状要合规")
@@ -627,6 +639,21 @@ class ExpectLiveTest(unittest.TestCase):
                 self.assertTrue(problems)
                 if not dc.consistency_problems(obj, code):
                     self.assertIn("expect-live", {rule for rule, _ in dc.op_problems(obj, code, expect)})
+
+    def test_usage_errors_are_still_usage_with_the_flag(self):
+        # 用法错（退出 2）时什么都没读：status 多给了 --expect-live 之类，带着同一个值判读仍是 usage
+        for name, (obj, code) in by_op().items():
+            if code == dc.EXIT_USAGE:
+                with self.subTest(name):
+                    self.assertEqual(dc.judge(code, line(obj), expect_live=self.EXPECTED), ("usage", []))
+
+    def test_the_approved_live_version_given_to_judge_must_be_a_full_sha(self):
+        obj, code, _ = self.compliant()["deploy 成功"]
+        for bad in ("aaaaaaa", "F" * 40, "z" * 40, "", "a" * 41):
+            with self.subTest(bad):
+                verdict, problems = dc.judge(code, line(obj), expect_live=bad)
+                self.assertEqual(verdict, "unknown")
+                self.assertIn("40 位", problems[0])
 
     def test_expect_live_is_read_from_the_arguments(self):
         self.assertEqual(dc.expect_live_of(["plan", SHA_B, "--expect-live", SHA_A]), SHA_A)
@@ -837,7 +864,7 @@ class FakesTest(unittest.TestCase):
             return checker
 
         paths = [COMPLIANT] + bad_fakes()
-        with ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4)) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:  # 开发机上总并发不超过 6
             cls.results = dict(zip(paths, pool.map(check, paths)))
 
     @classmethod
@@ -1532,6 +1559,11 @@ class CliTest(unittest.TestCase):
                     p = subprocess.run([sys.executable, "-I", str(SCRIPT), "judge", "--exit-code", "0",
                                         "--stdout-file", str(path), *extra], capture_output=True, text=True, check=False)
                     self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), want, p.stdout)
+            # 给两次就是写错了：不能悄悄取最后一个
+            p = subprocess.run([sys.executable, "-I", str(SCRIPT), "judge", "--exit-code", "0", "--stdout-file",
+                                str(checked), "--expect-live", "c" * 40, "--expect-live", SHA_A],
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
 
 def workflow(name: str) -> str:
