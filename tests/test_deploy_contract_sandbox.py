@@ -96,14 +96,19 @@ print(json.dumps(out))
         home = Path.home()
         paths = [str(home / ".ssh" / "id_ed25519"), str(home / ".ssh" / "id_rsa"), str(home / ".ssh" / "config"),
                  "/root/.ssh/id_ed25519", dc.SANDBOX_HOME + "/.ssh/id_ed25519"]
-        sandbox = self.sandbox()
-        argv = sandbox.argv("deploy-contract-test-" + os.urandom(4).hex(), [self.tmp], self.tmp, sandbox.env({}),
-                            ["python3", "-I", "-c", script, *paths])
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        got = json.loads(p.stdout.strip().splitlines()[-1])
-        self.assertEqual(got.pop("ping"), "ENETUNREACH")
-        self.assertEqual(got, {path: "ENOENT" for path in paths})
+        # 容器里的用户：rootless docker 下是 0:0，rootful docker（GitHub 托管机）下是宿主机的 uid，这里两种都跑
+        for user in (None, "65534:65534"):
+            with self.subTest(user=user or "prepare() 定的"):
+                sandbox = self.sandbox()
+                if user:
+                    sandbox.user, sandbox.gid = user, 65534
+                argv = sandbox.argv("deploy-contract-test-" + os.urandom(4).hex(), [self.tmp], self.tmp,
+                                    sandbox.env({}), ["python3", "-I", "-c", script, *paths])
+                p = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                got = json.loads(p.stdout.strip().splitlines()[-1])
+                self.assertEqual(got.pop("ping"), "ENETUNREACH")
+                self.assertEqual(got, {path: "ENOENT" for path in paths})
 
     def test_probe_sees_the_network_when_there_is_one(self):
         # 对照组：同样的探测放进有网的容器，必须报出来

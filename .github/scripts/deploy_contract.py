@@ -782,7 +782,14 @@ except OSError as e:
 found = [n for n in ("ssh", "scp", "sftp", "ssh-agent", "ssh-add") if shutil.which(n)]
 item("ssh_client", not found, " ".join(found) or "没有 ssh 客户端")
 paths = spec["secret_paths"] + [os.path.join(os.environ.get("HOME", "/"), ".ssh")]
-there = [p for p in paths if os.path.lexists(p)]
+def present(path):
+    # 只有「没有这个文件」才算不在；没权限看（EACCES 之类）说明不了它不在
+    try:
+        os.lstat(path)
+        return "存在"
+    except OSError as e:
+        return "" if e.errno in (errno.ENOENT, errno.ENOTDIR) else errno.errorcode.get(e.errno, str(e))
+there = [f"{p}（{present(p)}）" for p in paths if present(p)]
 item("secret_paths", not there, " ".join(there) or f"{len(paths)} 个路径都不存在")
 extra = sorted(set(os.environ) - set(spec["allowed_env"]))
 item("env", not extra and "SSH_AUTH_SOCK" not in os.environ, " ".join(extra) or "只有给定的环境变量")
