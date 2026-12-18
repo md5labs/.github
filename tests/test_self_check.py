@@ -34,6 +34,7 @@ class SelfCheckTest(unittest.TestCase):
     def test_self_check_only_calls_workflows_that_exist(self):
         uses = self_check_uses()
         self.assertTrue(uses)
+        self.assertEqual(1, 2, "LES-263 临时 PR：故意写红，验 gate 判红，验完关掉")
         for name in uses:
             with self.subTest(name):
                 self.assertTrue((WORKFLOWS / name).is_file(), f"self-check 调用的 {name} 不存在")
