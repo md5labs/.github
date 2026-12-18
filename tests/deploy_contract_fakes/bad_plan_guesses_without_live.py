@@ -9,8 +9,8 @@ RULE = "unknown-on-fault"
 
 
 class Bad(FakeDeploy):
-    def prechecks(self, live, lock, target):
-        checks = super().prechecks(live, lock, target)
+    def prechecks(self, live, lock, target, expect_live=None):
+        checks = super().prechecks(live, lock, target, expect_live)
         if live is None:
             checks[0] = check("descendant", True, "没读到线上版本，当成是后代")
             checks[2] = check("migrations", True, "没读到线上版本，当成没有迁移")

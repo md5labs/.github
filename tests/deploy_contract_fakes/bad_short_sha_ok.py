@@ -17,7 +17,7 @@ class Bad(FakeDeploy):
         if op == "plan":
             p = self.git("rev-parse", "--verify", "--quiet", args[0].lower()[:40] + "^{commit}")
             if p is not None and p.returncode == 0:
-                args = [p.stdout.strip()]
+                args = [p.stdout.strip()] + args[1:]
         return op, args
 
 

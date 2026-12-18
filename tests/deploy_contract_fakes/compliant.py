@@ -9,6 +9,7 @@ DEPLOY_CONTRACT_FAULT 注入出错。
 没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
 一次读失败不影响别的：线上版本、锁、部署记录各读各的，读成了的照常报，没读成的写 null，整体是未知。
 迁移规则：区间里新增、修改、删除、移入、移出的文件，只要有一头的路径落在名叫 migrations 的目录下，就算有迁移。
+plan 可以带 --expect-live <批准时的线上 sha>（只认写在目标 sha 后面这一种写法）：读到的线上版本不是它就拒绝。
 
 同目录的 bad_*.py 各自只改这里的一个方法、违反契约的一条，契约测试必须把它们都判红。
 """
@@ -29,6 +30,7 @@ RECORD_RESULTS = ("deployed", "failed", "unknown")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_UNKNOWN = 0, 2, 10, 30
+EXPECT_LIVE_FLAG = "--expect-live"
 LOCK_NOT_READ = {"held": None, "holder": None, "since": None}
 LOCK_FREE = {"held": False, "holder": None, "since": None}
 
@@ -192,8 +194,9 @@ class FakeDeploy:
 
     # ---------------------------------------------------------------- 三道闸：后代、迁移、锁
 
-    def prechecks(self, live: str | None, lock: dict, target: str) -> list:
-        """live 是 None（线上版本没读成）时，要拿它来比的两项判不出来，写 null；锁没读成时 lock 一项写 null。"""
+    def prechecks(self, live: str | None, lock: dict, target: str, expect_live: str | None = None) -> list:
+        """live 是 None（线上版本没读成）时，要拿它来比的几项判不出来，写 null；锁没读成时 lock 一项写 null。
+        带了 expect_live（批准时的线上 sha）才有 live_expected 这一项。"""
         descendant = files = None
         if live is not None:
             descendant = self.is_ancestor(live, target)
@@ -207,7 +210,9 @@ class FakeDeploy:
             check("default_branch", on_default, branch or "读不出默认分支"),
             check("migrations", None if files is None else not files, " ".join(files or [])),
             check("lock", None if lock["held"] is None else not lock["held"], lock["holder"] or ""),
-        ]
+        ] + ([] if expect_live is None else [
+            check("live_expected", None if live is None else live == expect_live, f"批准时是 {expect_live[:12]}"),
+        ])
 
     # ---------------------------------------------------------------- 输出
 
@@ -249,10 +254,10 @@ class FakeDeploy:
         return self.emit("status", ok, live=got["live_sha"], lock=got["lock"], record=got["record"],
                          checks=[check("read_production", ok, "；".join(errors))])
 
-    def op_plan(self, target: str) -> int:
+    def op_plan(self, target: str, expect_live: str | None = None) -> int:
         got, errors = self.read_each(live_sha=self.read_live, lock=self.read_lock)
         lock = got["lock"] or dict(LOCK_NOT_READ)
-        checks = self.prechecks(got["live_sha"], lock, target)
+        checks = self.prechecks(got["live_sha"], lock, target, expect_live)
         if errors:
             checks.append(check("read_production", None, "；".join(errors)))
         return self.emit("plan", verdict(checks), live=got["live_sha"], target=target, lock=lock, checks=checks)
@@ -273,8 +278,10 @@ class FakeDeploy:
         shapes = {"status": 0, "plan": 1}
         if op not in shapes:
             raise UsageError(f"这份假实现只有 status 和 plan，没有：{op}")
-        if len(args) != shapes[op]:
-            raise UsageError(f"{op} 要 {shapes[op]} 个参数，给了 {len(args)} 个")
+        if op == "plan" and len(args) == 3 and args[1] == EXPECT_LIVE_FLAG:
+            args = [args[0], args[2]]
+        elif len(args) != shapes[op]:
+            raise UsageError(f"{op} 要 {shapes[op]} 个参数（plan 可以再带 {EXPECT_LIVE_FLAG} <sha>），给了 {len(args)} 个")
         for sha in args:
             if not self.is_sha(sha):
                 raise UsageError(f"要 40 位小写 sha，给的是：{sha}")
@@ -286,15 +293,16 @@ class FakeDeploy:
         try:
             op, args = self.parse(argv)
         except UsageError as e:
-            print("用法：status | plan <sha>", file=sys.stderr)
+            print(f"用法：status | plan <sha> [{EXPECT_LIVE_FLAG} <sha>]", file=sys.stderr)
             op = argv[0] if argv and argv[0] in OPS else None
             return self.emit(op, False, checks=[check("usage", False, str(e))], code=EXIT_USAGE)
         try:
             return getattr(self, "op_" + op)(*args)
         except Exception as e:  # 没料到的错也要给出契约结果：按未知报，不能不带最后一行 JSON 就退出
             print(f"[fake] {op} 出了没料到的错：{type(e).__name__}", file=sys.stderr)
+            expected = [check("live_expected", None, "没比成")] if len(args) > 1 else []
             return self.emit(op, None, target=args[0] if args else None,
-                             checks=[check("internal_error", None, type(e).__name__)])
+                             checks=[check("internal_error", None, type(e).__name__)] + expected)
 
 
 if __name__ == "__main__":
