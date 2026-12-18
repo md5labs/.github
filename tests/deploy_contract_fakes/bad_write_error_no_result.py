@@ -15,6 +15,7 @@ WRITE_PATH = True  # 写路径的样本：只在隔离容器里跑
 class Bad(FakeDeploy):
     def write_record(self, target, result):
         self.transport()
+        self.hold("before_record_write")
         record = {"sha": target, "result": result, "at": now()}
         try:
             (self.prod / "record").write_text(json.dumps(record) + "\n", encoding="utf-8")

@@ -6,12 +6,15 @@
 「生产」是 DEPLOY_CONTRACT_PROD 指的目录（live_sha、lock、record 三个文件），代码仓是 DEPLOY_CONTRACT_REPO 指的夹具仓，
 DEPLOY_CONTRACT_FAULT 注入出错（这一层相当于各仓接线时换上的假 ssh）：
   read_fail、timeout              每次碰生产都失败、都挂住
-  write_fail                      切版本那一步失败（明确的失败）
+  prepare_fail                    受理之后、改线上之前的准备那一步明确失败
+  write_fail                      真正改线上版本的那次写被拒
   readback_fail                   切完版本后回读线上那一次没回
   switch_dropped                  切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回
+  before_record_write             停在写部署记录之前，等契约测试改完假生产再放行
   lost_after_write、lost_after_record  切完版本后、写完记录后和生产断了联系（之后的读写、放锁都失败）
   hold_before_lock、hold_after_lock    停在加锁前、加锁后，建 <停顿点>.waiting，等契约测试建 <停顿点>.resume 再走
-写路径的五种注入真正打下去的那一刻也这样停一下（断点，见 stop）：契约测试核对那一刻的假生产，证明注入真的打在约定的位置。
+写路径的注入真正打下去的那一刻也这样停一下（断点，见 stop）：契约测试核对那一刻的假生产，证明注入真的打在约定的位置。
+结果不明（未知而且动过生产）时不放锁：锁留在生产上，交给人处理；确定没动生产、或者有了结论（成功、失败）才放锁。
 没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
 一次读失败不影响别的：线上版本、锁、部署记录各读各的，读成了的照常报，没读成的写 null，整体是未知。
 迁移规则：区间里新增、修改、删除、移入、移出的文件，只要有一头的路径落在名叫 migrations 的目录下，就算有迁移。
@@ -163,8 +166,9 @@ class FakeDeploy:
 
     def stop(self, point: str) -> None:
         """停在这一点，等对面放行（等到期限还没人放行就接着跑）。写路径的注入真正打下去时，在这几个断点上停：
-        write_fail（切版本那次写被拒）、switch_dropped（切版本那次写被吞）、readback_dropped（切完后回读那一次被丢）、
-        lost_after_write、lost_after_record（断联那一刻）。"""
+        prepare_fail（准备那一步失败）、write_fail（切版本那次写被拒）、switch_dropped（切版本那次写被吞）、
+        readback_dropped（切完后回读那一次被丢）、before_record_write（写记录之前）、lost_after_write、
+        lost_after_record（断联那一刻）。"""
         (self.prod / f"{point}.waiting").touch()
         end = time.monotonic() + self.deadline
         while not (self.prod / f"{point}.resume").exists() and time.monotonic() < end:
@@ -232,11 +236,18 @@ class FakeDeploy:
         self.lost = True
         self.stop(self.fault)
 
+    def prepare(self, target: str) -> None:
+        """受理之后、改线上之前的准备（相当于上传、构建新版本）。这一步明确失败时线上还没动。"""
+        self.transport()
+        if self.fault == "prepare_fail":
+            self.stop("prepare_fail")
+            raise StepFailed(f"准备 {target[:12]} 那一步失败")
+
     def write_live(self, target: str) -> None:
         self.transport()
         if self.fault == "write_fail":
             self.stop("write_fail")
-            raise StepFailed("切到新版本那一步失败（假生产拒写 live_sha）")
+            raise ProdError("切到新版本那次写被拒（假生产拒写 live_sha）：前面的步骤已经动过生产，结果说不准")
         if self.fault == "switch_dropped":
             self.stop("switch_dropped")
             self.drop_next_read = True  # 写被吞掉了，这边看来却是成功的
@@ -253,6 +264,7 @@ class FakeDeploy:
     def write_record(self, target: str, result: str) -> dict:
         """部署记录：record 文件，一行 JSON，只留最近一条。"""
         self.transport()
+        self.hold("before_record_write")
         record = {"sha": target, "result": result, "at": now()}
         try:
             (self.prod / "record").write_text(json.dumps(record) + "\n", encoding="utf-8")
@@ -396,10 +408,14 @@ class FakeDeploy:
         try:
             self.hold("hold_after_lock")
             result = self.deploy_locked(target, live, [c for c in checks if c["name"] == "live_expected"])
-        except Exception as e:  # 没料到的错：锁照样放，结果按动没动说不清报
+        except Exception as e:  # 没料到的错：说不清动没动，锁留着
             result = self.result("deploy", None, touched=None, target=target, phase="lock",
                                  checks=[check("internal_error", None, type(e).__name__),
                                          check("record", None, "没料到的错，记录没写")])
+        if self.leave_lock(result):
+            result["checks"].append(check("lock_release", None, "结果不明：锁留在生产上，交给人处理"))
+            result["lock"] = dict(LOCK_NOT_READ)
+            return self.finish(result)
         released = self.release_lock()
         # 先放锁、确认放掉了，再报结果：不能先说「锁已经放了」再去放
         if released:
@@ -412,6 +428,10 @@ class FakeDeploy:
                 result["touched"] = None  # 自己加的锁可能还在：说不清生产动没动
         return self.finish(result)
 
+    def leave_lock(self, result: dict) -> bool:
+        """结果不明而且动过（或说不清动没动）生产：不放锁，留现场。确定没动、或者有了结论，才放锁。"""
+        return result["ok"] is None and result["touched"] is not False
+
     def deploy_locked(self, target: str, baseline: str, expected: list) -> dict:
         """已经拿到锁。预检和加锁之间线上可能被别的部署换掉：在锁内重读线上版本，和预检时读到的（baseline）
         不是同一版就拒绝，哪怕目标仍是新线上版本的后代：被批准的是 baseline → 目标 这个区间。拒绝时什么都不写。
@@ -423,6 +443,12 @@ class FakeDeploy:
             expected = [check("live_expected", None, "锁内重读线上版本没成，比不了") for _ in expected]
             return self.result("deploy", None, target=target, phase="lock",
                                checks=expected + [check("read_production", None, str(e))])
+        try:
+            self.read_record()
+        except ProdError as e:
+            # 上一条部署记录读不出：动了生产以后记录多半也写不进去，还没动就停
+            return self.result("deploy", None, live=live, target=target, phase="lock",
+                               checks=expected + [check("previous_record", None, str(e))])
         checks = self.prechecks(live, LOCK_FREE, target) + expected
         moved = "" if live == baseline else f"预检时线上是 {baseline[:12]}，拿到锁后变成了 {live[:12]}"
         checks.append(check("live_unchanged", live == baseline, moved))
@@ -433,24 +459,28 @@ class FakeDeploy:
 
     def switch(self, target: str, checks: list) -> dict:
         # 从这里起算动过生产：哪怕下面第一步就报错，也不能再报「没动」
-        failed = None
+        try:
+            self.prepare(target)
+        except StepFailed as e:
+            # 准备明确失败，线上还没动：读回线上版本作证，是失败（20）；读不出就是未知（读失败优先）
+            try:
+                live = self.read_live()
+            except ProdError as read_error:
+                checks.append(check("prepare", False, str(e)))
+                return self.deploy_unknown(target, "prepare", checks, str(read_error))
+            return self.deploy_failed(target, "prepare", checks, str(e), live)
+        except ProdError as e:
+            return self.deploy_unknown(target, "prepare", checks, str(e))
         try:
             self.write_live(target)
-        except StepFailed as e:
-            failed = str(e)
         except ProdError as e:
             return self.deploy_unknown(target, "switch", checks, str(e))
-        # 读失败优先：步骤明确失败了，但回头读不出线上是哪一版，整体就是未知
         try:
             live = self.read_live()
         except ProdError as e:
-            if failed:
-                checks.append(check("switch", False, failed))
             return self.deploy_unknown(target, "switch", checks, str(e))
-        if failed is None and live != target:
-            failed = "切换后线上不是目标版本"
-        if failed:
-            return self.deploy_failed(target, "switch", checks, failed, live)
+        if live != target:
+            return self.deploy_failed(target, "switch", checks, "切换后线上不是目标版本", live)
         try:
             record = self.write_record(target, "deployed")
         except ProdError as e:

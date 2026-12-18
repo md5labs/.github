@@ -19,7 +19,8 @@ class Bad(FakeDeploy):
 
     def write(self, result):
         released = [c["ok"] for c in result["checks"] if c["name"] == "lock_release"]
-        if result["op"] == "deploy" and released == [None] and self.baseline and result["record"] is not None:
+        if (result["op"] == "deploy" and self.lost and released == [None] and self.baseline
+                and result["record"] is not None):
             result = {**result, "live_sha": self.baseline}
         super().write(result)
 

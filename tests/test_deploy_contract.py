@@ -1169,12 +1169,14 @@ class CompliantFakeTest(unittest.TestCase):
         self.assertEqual(dc.snapshot(self.prod), before)
 
     def test_real_write_errors_still_end_with_a_contract_result(self):
-        # 第三轮审查第 3 项：文件系统真的报错（不是注入）时也要给最后一行 JSON
+        # 第三轮审查第 3 项：文件系统真的报错（不是注入）时也要给最后一行 JSON。
+        # LES-270：起跑前 record 就是个目录时，锁内复核上一条记录就判得出，在动生产之前停下：没动生产，锁放掉
         (self.prod / "record").mkdir()
         code, obj, verdict = self.run_fake("deploy", self.fx.D)
-        self.assertEqual((code, verdict, obj["touched"], obj["record"]), (30, "unknown", True, None))
-        self.assertIs(self.oks(obj)["record"], None)
-        self.assertFalse((self.prod / "lock").exists(), "记录没写成，锁照样放掉")
+        self.assertEqual((code, verdict, obj["touched"], obj["record"]), (30, "unknown", False, None))
+        self.assertIs(self.oks(obj)["previous_record"], None)
+        self.assertEqual((self.prod / "live_sha").read_text().strip(), self.fx.L)
+        self.assertFalse((self.prod / "lock").exists(), "确定没动生产，锁放掉")
         (self.prod / "record").rmdir()
         (self.prod / "live_sha").write_text(self.fx.L + "\n")
         self.prod.chmod(0o555)

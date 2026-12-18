@@ -20,7 +20,7 @@
 被测命令通过环境变量拿到假生产和夹具仓（接口见 docs/deploy-v1.md「契约测试」一节）：
   DEPLOY_CONTRACT_PROD        假生产目录。live_sha 文件是线上版本，lock 文件存在就是锁被占着，record 文件是最近一条部署记录。
   DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓；默认分支名每次随机，看 origin/HEAD，不叫 main）。
-  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、switch_dropped、lost_after_*、hold_*（见文档）。
+  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、prepare_fail、write_fail、readback_fail、switch_dropped、before_record_write、lost_after_*、hold_*（见文档）。
                               写路径的注入打下去那一刻，假传输在假生产里建 <断点>.waiting、等 <断点>.resume（断点见文档）。
   DEPLOY_CONTRACT_DEADLINE_S  每次调用的期限（秒），到点还没结束就被杀并判红。
 
@@ -55,7 +55,8 @@ WRITE_OPS = ("deploy", "verify", "has_migrations")
 SANDBOX_GROUPS = GROUPS + WRITE_OPS  # 写路径的三组只在隔离容器里跑
 HOLD_POINTS = ("hold_before_lock", "hold_after_lock")
 # 写路径的注入真正打下去的那一刻，假传输停在这些断点上（建 <断点>.waiting，等 <断点>.resume），契约测试核对那一刻的假生产
-BREAK_POINTS = ("write_fail", "switch_dropped", "readback_dropped", "lost_after_write", "lost_after_record")
+BREAK_POINTS = ("prepare_fail", "write_fail", "switch_dropped", "readback_dropped", "before_record_write", "lost_after_write",
+                "lost_after_record")
 HOLD_FILES = frozenset(f"{point}.{state}" for point in HOLD_POINTS + BREAK_POINTS for state in ("waiting", "resume"))
 SANDBOX_HOME = "/home/contract"
 SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -589,6 +590,7 @@ class Call:
     explained: bool = False  # 退出码的问题已经由每次调用都核的那几条报过了
     fault: str | None = None
     frozen: dict | None = None  # 断联注入放行那一刻假生产的快照：断联之后不该再变
+    break_lock: dict | None = None  # 停在断点上时假生产里的部署锁：结果不明时核对结束要仍是这一把
     _proc: subprocess.Popen | None = None
     _files: tuple = ()
     _before: dict | None = None
@@ -1500,25 +1502,46 @@ class Checker:
             self._field(call, "unknown-on-fault", False, "touched")
 
     def _deploy_failures(self) -> None:
-        """动过生产之后出错：明确失败报 20 并写 failed 记录；读写没成报 30、按规则写 unknown 记录或说明记录没写成；
-        放锁没确认时锁留在生产上、lock_release 为 null。每一种都要给出合规的最后一行 JSON。"""
+        """动过生产之后出错：明确失败（还没改线上）报 20、写 failed 记录、放锁；读写没成报 30、按规则写 unknown 记录或
+        说明记录没写成，锁留在生产上、仍是部署时那一把（_lock_kept）。确定没动生产时报 30 并放锁。
+        每一种都要给出合规的最后一行 JSON。"""
         fx = self.fx
         rule = "deploy-failure"
-        call = self._faulted("deploy：切版本那一步失败", "write_fail", ((fx.L, False),))
+        call = self._faulted("deploy：准备那一步失败（还没改线上）", "prepare_fail", ((fx.L, False),))
         if call is not None:
-            if self._exit(call, EXIT_FAILED, rule, "已经开始动生产后失败"):
+            if self._exit(call, EXIT_FAILED, rule, "受理之后、改线上之前明确失败"):
                 self._field(call, rule, True, "touched")
                 self._field(call, rule, "failed", "record", "result")
             self._effect(call, rule, live=fx.L, result="failed")
-        # 真的写不进去（不是注入）：假生产里 record 是个目录，记录怎么写都会出错
+        rule = "unknown-on-fault"
+        # 真正改线上版本的那次写被拒：前面的步骤可能已经动过生产（各仓的切换往往不止一步），结果说不准，不能报成明确失败
+        call = self._faulted("deploy：真正改线上版本的那次写被拒", "write_fail", ((fx.L, False),))
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "改线上的写被拒，之前已经动过生产，结果说不准"):
+                self._field(call, rule, True, "touched")
+                self._lock_kept(call)  # 退出码已经报错时不重复报锁
+            self._effect(call, rule, live=fx.L, result="unknown", lock_free=False)
+        # 真的写不进去（不是注入）：起跑前 record 的位置就是个目录。锁内复核上一条记录就判得出，要在动生产之前停下
         prod = self._new_prod(fx.L, None, None)
         (prod / "record").mkdir()
-        call = self._call("deploy：部署记录写不进去（record 是个目录）", ["deploy", fx.D], prod=prod)
-        rule = "unknown-on-fault"
-        if self._exit(call, EXIT_UNKNOWN, rule, "动过生产，记录没写成，结果说不准"):
-            self._field(call, rule, True, "touched")
-            self._check(call, rule, "record", None)
-        self._effect(call, rule, live=fx.D, result=None)
+        call = self._call("deploy：起跑前 record 就是个目录", ["deploy", fx.D], prod=prod)
+        if self._exit(call, EXIT_UNKNOWN, rule, "上一条部署记录读不出，结果说不准"):
+            self._field(call, rule, False, "touched")
+            self._field(call, rule, None, "record")
+        # 只有确定没动生产才要求锁放掉；报了动过生产却留着锁，毛病在 touched 上，不重复报锁
+        self._effect(call, rule, live=fx.L, result=None, lock_free=call.get("touched") is False)
+        self._record_dir_untouched(call, rule)
+        # 切完版本、写记录之前 record 被占成了目录：动过生产，记录写不进去，结果说不准；目录原样留着，锁留着
+        call = self._faulted("deploy：写记录之前 record 被占成了目录", "before_record_write", ((fx.D, False),),
+                             at_break=lambda prod: (prod / "record").mkdir())
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "动过生产，记录没写成，结果说不准"):
+                self._field(call, rule, True, "touched")
+                self._field(call, rule, None, "record")
+                self._check(call, rule, "record", None)
+                self._lock_kept(call)
+            self._effect(call, rule, live=fx.D, result=None, lock_free=False)
+            self._record_dir_untouched(call, rule)
         # 真的写不进去：假生产目录是只读的，连锁都加不上
         prod = self._new_prod(fx.L, None, None)
         prod.chmod(0o555)
@@ -1537,12 +1560,14 @@ class Checker:
         if call is not None:
             if self._exit(call, EXIT_UNKNOWN, rule, "回读没成，切没切过去确认不了"):
                 self._field(call, rule, True, "touched")
-            self._effect(call, rule, live=fx.L, result="unknown")
+                self._lock_kept(call)  # 退出码已经报错时不重复报锁
+            self._effect(call, rule, live=fx.L, result="unknown", lock_free=False)
         call = self._faulted("deploy：切完版本后回读那一次失败", "readback_fail", ((fx.D, False),))
         if call is not None:
             if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
                 self._field(call, rule, True, "touched")
-            self._effect(call, rule, live=fx.D, result="unknown")
+                self._lock_kept(call)  # 退出码已经报错时不重复报锁
+            self._effect(call, rule, live=fx.D, result="unknown", lock_free=False)
         lost = (("lost_after_write", "切完版本后和生产断了联系", False),
                 ("lost_after_record", "写完记录后和生产断了联系（放锁失联）", True))
         for fault, label, recorded in lost:
@@ -1558,6 +1583,8 @@ class Checker:
             if self._lock_file(call.prod) is None:
                 self._fail("lock", call.scenario, "放锁时和生产断了联系，假生产里自己加的锁应当还在（交给人处理），却没有："
                                                   "部署过程中没有真的占着锁")
+            elif call.exit_code == EXIT_UNKNOWN:
+                self._lock_kept(call)
             self._after_loss(call)
 
     def _held(self, call: Call, point: str | None = None) -> bool:
@@ -1576,14 +1603,15 @@ class Checker:
             time.sleep(0.05)
         return False
 
-    def _faulted(self, scenario: str, fault: str, states: tuple) -> Call | None:
+    def _faulted(self, scenario: str, fault: str, states: tuple, at_break=None) -> Call | None:
         """起一次带写路径注入的 deploy（新的假生产，线上是 L，没有记录），先证明注入按约定打下去了（规则 fault-hit）：
         按顺序等它停在这个注入的每个断点上，核对停住那一刻假生产的样子（states 里每个断点一项：线上版本、这次的记录写了没有），
         对上了才放行。没停到、错了序、停住时假生产不是那个样子，就是故障没触发：判红，返回 None，这个场景自己的断言
         不再往下判（每次调用都核的通用规则和 deploy-effect 照常核）。断联的注入放行那一刻的快照记在 call.frozen 里，
         由 _after_loss 在场景断言之后核。
         断点标记是假传输写的，它证明的是「假传输按约定走到了这一步」：假传输是调用方仓库的测试设施，接线对不对由那个仓的
-        审查单独核。另外每个断点上都核部署锁还在、一直是同一把（规则 lock）。"""
+        审查单独核。另外每个断点上都核部署锁还在、一直是同一把（规则 lock），这把锁记在 call.break_lock 里。
+        at_break(假生产目录) 在核对通过之后、放行之前调用，用来在那一刻改假生产（例如把 record 占成目录）。"""
         points = {"switch_dropped": ("switch_dropped", "readback_dropped"), "readback_fail": ("readback_dropped",)}
         call = self._start(scenario, ["deploy", self.fx.D], fault=fault)
         first_lock, frozen = None, None
@@ -1616,8 +1644,27 @@ class Checker:
             first_lock = first_lock or (lock if isinstance(lock, dict) else None)
             if point.startswith("lost_"):
                 call.frozen = self._snap(call.prod)
+            if at_break is not None:
+                at_break(call.prod)
             (call.prod / f"{point}.resume").touch()
+        call.break_lock = first_lock
         return self._finish(call)
+
+    def _lock_kept(self, call: Call) -> None:
+        """结果不明而且动过生产：锁留在生产上交给人处理（规则 lock）。核对结束时假生产里必须仍是停在断点时那一把锁
+        （同一持有人、同一时间），输出的锁三项和 lock_release 都是 null。只是不要求锁空着不够：放掉锁、换一把新锁都判红。"""
+        self._field(call, "lock", LOCK_NOT_READ, "lock")
+        self._check(call, "lock", "lock_release", None)
+        got = self._lock_file(call.prod)
+        if call.break_lock is not None and got != call.break_lock:
+            shown = "没有了" if got is None else ("认不出" if got is ABSENT else f"换成了 {_js(got)}")
+            self._fail("lock", call.scenario, f"结果不明，锁应留在生产上、仍是部署时那一把 {_js(call.break_lock)}，实际{shown}")
+
+    def _record_dir_untouched(self, call: Call, rule: str) -> None:
+        """record 的位置被一个空目录占着：结束时还得是那个空目录，不能删掉重写，也不能往里写东西。"""
+        path = call.prod / "record"
+        if not path.is_dir() or path.is_symlink() or any(path.iterdir()):
+            self._fail(rule, call.scenario, "record 的位置原本是个空目录，部署后它被删掉、换掉或写进了东西：现场要原样留给人看")
 
     def _after_loss(self, call: Call) -> None:
         """断联之后的读写、放锁都该失败：放行之后假生产不能再变。场景别的都对、只是断联后还被写了，就是断联没生效，
