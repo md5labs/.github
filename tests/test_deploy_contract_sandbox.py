@@ -262,9 +262,12 @@ class SandboxRunTest(unittest.TestCase):
 
     def test_failures_after_touching_production_still_end_with_a_contract_result(self):
         want = {
-            "deploy：切版本那一步失败": (20, True),
-            "deploy：部署记录写不进去（record 是个目录）": (30, True),
+            "deploy：准备那一步失败（还没改线上）": (20, True),
+            "deploy：真正改线上版本的那次写被拒": (30, True),
+            "deploy：起跑前 record 就是个目录": (30, False),
+            "deploy：写记录之前 record 被占成了目录": (30, True),
             "deploy：假生产目录只读，锁加不上": (30, None),
+            "deploy：切版本没落到生产上，回读也没回": (30, True),
             "deploy：切完版本后回读那一次失败": (30, True),
             "deploy：切完版本后和生产断了联系": (30, True),
             "deploy：写完记录后和生产断了联系（放锁失联）": (30, True),
@@ -280,10 +283,22 @@ class SandboxRunTest(unittest.TestCase):
         call = self.scenario("deploy：假生产目录只读，锁加不上")
         self.assertEqual((call.changed, call.obj["touched"]), (False, False), "锁没加上就停，不切版本")
         self.assertIsNone(self.scenario("deploy：切完版本后回读那一次失败").obj["live_sha"], "没读到就是 null，不填目标")
-        for name in ("deploy：切完版本后和生产断了联系", "deploy：写完记录后和生产断了联系（放锁失联）"):
-            call = self.scenario(name)
-            self.assertIs(call.check("lock_release"), None)
-            self.assertIn("lock", call.after, "放锁失联：锁留在生产上，交给人处理")
+        # 结果不明（退出 30、动过生产）：锁留在生产上交给人处理，输出的锁三项和 lock_release 都是 null
+        for name, (code, touched) in want.items():
+            if (code, touched) != (30, True):
+                continue
+            with self.subTest(name):
+                call = self.scenario(name)
+                self.assertIs(call.check("lock_release"), None)
+                self.assertEqual(call.obj["lock"], dc.LOCK_NOT_READ)
+                self.assertIn("lock", call.after, "结果不明：锁留在生产上，交给人处理")
+        # 有结论（失败）、确定没动生产：锁放掉
+        for name in ("deploy：准备那一步失败（还没改线上）", "deploy：起跑前 record 就是个目录"):
+            with self.subTest(name):
+                self.assertNotIn("lock", self.scenario(name).after)
+        call = self.scenario("deploy：写记录之前 record 被占成了目录")
+        self.assertEqual((call.obj["record"], call.check("record"), call.after["record"]), (None, None, "dir"))
+        self.assertIs(self.scenario("deploy：起跑前 record 就是个目录").changed, False, "还没动生产就停了")
 
     def test_migrations_are_judged_by_has_migrations_and_deploy(self):
         for name in ("has_migrations：区间里有迁移", "has_migrations：迁移文件是中文名", "has_migrations：迁移文件被挪出了迁移目录",
@@ -303,7 +318,9 @@ class SandboxRunTest(unittest.TestCase):
     def test_each_write_fault_stopped_at_its_breakpoints(self):
         # 故障有没有触发和输出对不对分开核：合规实现在每种写路径注入上都停在了约定的断点，契约测试核过那一刻再放行
         want = {
-            "deploy：切版本那一步失败": ("write_fail",),
+            "deploy：准备那一步失败（还没改线上）": ("prepare_fail",),
+            "deploy：真正改线上版本的那次写被拒": ("write_fail",),
+            "deploy：写记录之前 record 被占成了目录": ("before_record_write",),
             "deploy：切版本没落到生产上，回读也没回": ("switch_dropped", "readback_dropped"),
             "deploy：切完版本后回读那一次失败": ("readback_dropped",),
             "deploy：切完版本后和生产断了联系": ("lost_after_write",),

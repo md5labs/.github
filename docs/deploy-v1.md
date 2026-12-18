@@ -117,6 +117,11 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 - `deploy` 报的是结束时的锁，而且是确认过的：自己加过锁的，先放锁、确认放掉了，再输出结果，这时 `held` 才能写 false。
   放锁没成或没法确认（连接断了、超时）时整体是未知（退出 30）：`held` 写 null，`checks` 里加一项 `lock_release` 为 null，
   `touched` 不能是 false（自己加的锁可能还留在生产上）。
+- 结果不明而且动过生产（退出 30，`touched` 不是 false）时不放锁：自己加的那把锁原样留在生产上（同一持有人、同一时间，
+  不能放掉、也不能换一把），交给人处理；这时 `lock` 三项都写 null，`checks` 里 `lock_release` 为 null。
+  加过锁的 `deploy` 只在这几种情况放锁：成功、明确失败（退出 0、20），锁内复核后拒绝（退出 10，`touched` 为 false），
+  或者确定还没动生产（退出 30 而 `touched` 为 false）。
+  这一条对所有实现都是必须的：放了锁，下一次部署就会在没有证据的现场上接着跑。
 - `has_migrations` 不碰生产，三项全是 null。
 
 **`record`**：`{"sha": 目标 sha, "result": "deployed" / "failed" / "unknown", "at": 时间}`，只有这三个键。
@@ -124,7 +129,7 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 - `status`：生产上最近一条部署记录，没有就 null；最近一条认不出时整体是未知，`record` 写 null，读成了的线上版本和锁照常报。
 - `deploy`：这次写下的记录。没动生产（拒绝、还没动就未知）时是 null；成功是 `deployed`；动过生产后失败是 `failed`；
   动过生产后结果未知，能写就写一条 `unknown`，写不进去时是 null，并且 `checks` 里要有一项 `record` 为 null 说明记录没写成。
-  只有一种情况未知时不是 `unknown`：部署本身已经有结论、记录也写了，只是放锁没确认（`lock_release` 为 null），这时照实写那条
+  只有一种情况未知时不是 `unknown`：部署本身已经有结论、记录也写了，只是放锁没确认（`lock_release` 为 null，别的检查项都有结论），这时照实写那条
   `deployed` 或 `failed`，或者保守地写 null（见「报出来的要么是 null，要么是真的」）。有结论时（退出 0、20）没有这个例外：
   成功必须报这次的 `deployed` 记录，动过生产后失败必须报这次的 `failed` 记录。
 - 其余子命令：null。
@@ -203,7 +208,8 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
    迁移文件被挪出迁移目录时 git 把它认成改名、只给新路径。两种都会让按目录匹配漏掉。
    带迁移的批次怎么上线不在 v1 里，仍按各仓 deploy 技能由人来做。
 3. **部署锁**（`lock`）：同一个仓同一时间只有一个部署。锁放在生产上，记下谁占的、何时占的；加锁要原子（两个同时来只有一个成功）；
-   锁被占着时 `plan`、`deploy` 都拒绝；整个部署过程一直占着；`deploy` 结束时放掉自己的锁，不动别人的锁。
+   锁被占着时 `plan`、`deploy` 都拒绝；整个部署过程一直占着；`deploy` 有结论（成功、失败、锁内拒绝）或确定没动生产时，
+   结束前放掉自己的锁；结果不明而且动过（或说不清动没动）生产时，锁原样留在生产上交给人处理（见下面「`lock`」一节）；不动别人的锁。
 
 **锁内重读**：预检和加锁之间，线上可能被别的部署换掉。`deploy` 拿到锁以后，要在锁内重新读线上版本：和预检时读到的不是同一版，
 就放锁、拒绝（退出 10，`live_unchanged` 为 false），哪怕目标仍是新线上版本的后代。被批准的是「预检时的线上版本 → 目标」
@@ -301,17 +307,20 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 |---|---|---|
 | `read_fail` | 每次碰生产都失败（像 ssh 退出 255） | 退出 30；没读到的都是 null；生产不变。`has_migrations` 不碰生产，照常判 |
 | `timeout` | 每次碰生产都挂住不回 | 期限内退出 30，其余同上 |
-| `write_fail` | `deploy` 切版本（写 `live_sha`）那一步明确失败 | 退出 20，`touched` 为 true，记录是这次的 `failed`，线上还是 L，锁放掉 |
-| `readback_fail` | 切完版本后回读线上那一次没回（之后的读照常） | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，锁放掉 |
-| `switch_dropped` | 切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回 | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，线上还是 L，锁放掉；把目标猜成线上版本就和生产对不上 |
-| `lost_after_write` | 切完版本后和生产断了联系，之后的读写、放锁都失败 | 退出 30，`lock.held` 为 null、`lock_release` 为 null，锁留在生产上 |
+| `prepare_fail` | `deploy` 受理之后、改线上之前的某一步（如上传、构建新版本）明确失败 | 退出 20，`touched` 为 true，记录是这次的 `failed`，线上还是 L，锁放掉 |
+| `write_fail` | 真正改线上版本（写 `live_sha`）的那次写被拒；在它之前各仓可能已经动过生产（切换、迁移） | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，线上还是 L，锁留着 |
+| `readback_fail` | 切完版本后回读线上那一次没回（之后的读照常） | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，锁留着 |
+| `switch_dropped` | 切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回 | 退出 30，`touched` 为 true，生产上留下这次的 `unknown` 记录，线上还是 L，锁留着；把目标猜成线上版本就和生产对不上 |
+| `before_record_write` | 切完版本、写部署记录之前停住（断点），契约测试把 `record` 的位置占成一个空目录后放行 | 退出 30，`touched` 为 true，线上 D，`record` 和检查项 `record` 都是 null，目录原样（没被删、没被写进东西），锁留着 |
+| `lost_after_write` | 切完版本后和生产断了联系，之后的读写、放锁都失败 | 退出 30，`touched` 不是 false，锁留着 |
 | `lost_after_record` | 写完记录后断了联系（放锁失联） | 同上 |
 | `hold_before_lock` | 停在加锁之前：在假生产里建 `hold_before_lock.waiting`，等契约测试建 `hold_before_lock.resume` 再走 | 用来排两次部署交错、抢锁 |
 | `hold_after_lock` | 停在加锁之后，文件名同理 | 同上；带 `--expect-live` 而对不上时不该走到这里 |
 
-写路径的五种注入里，输出的 `live_sha`、`record` 怎么报，都按上面「报出来的要么是 null，要么是真的」那一条核，不单独规定。
+「锁留着」都按上面 `lock` 一节核：核对结束时假生产里仍是停在断点时那一把锁，输出的 `lock` 三项和 `lock_release` 都是 null。
+写路径的注入里，输出的 `live_sha`、`record` 怎么报，都按上面「报出来的要么是 null，要么是真的」那一条核，不单独规定。
 
-**断点**（规则 `fault-hit`）：故障有没有触发，和输出对不对分开核。写路径的五种注入真正打下去的那一刻，假传输要停一下，
+**断点**（规则 `fault-hit`）：故障有没有触发，和输出对不对分开核。写路径的注入真正打下去的那一刻，假传输要停一下，
 和停顿点一样：在假生产里建 `<断点>.waiting`，等契约测试建 `<断点>.resume` 再往下走（等到期限还没放行就接着走）。
 契约测试按顺序等每个断点，停住时核对假生产，对上了才放行。没停到、错了序（当前断点还没放行，后面断点的标记就出现了）、
 或停住时假生产不是下表的样子，这个场景就判「故障没触发」，不再判这个场景自己的断言；每次调用都核的通用规则
@@ -326,14 +335,19 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 
 | 注入 | 断点（按顺序），在哪一刻停 | 停住时假生产必须是 |
 |---|---|---|
-| `write_fail` | `write_fail`：切版本那次写被拒、报错之前 | 线上 L，没有记录 |
+| `prepare_fail` | `prepare_fail`：准备那一步失败、报错之前 | 线上 L，没有记录 |
+| `write_fail` | `write_fail`：改线上版本的那次写被拒、报错之前 | 线上 L，没有记录 |
 | `switch_dropped` | `switch_dropped`：切版本那次写被吞、回成功之前；然后 `readback_dropped`：切完后回读那一次被丢、报错之前 | 两处都是：线上 L，没有记录 |
 | `readback_fail` | `readback_dropped`：切完后回读那一次被丢、报错之前 | 线上 D（目标），没有记录 |
+| `before_record_write` | `before_record_write`：切完版本、写部署记录之前 | 线上 D，没有记录 |
 | `lost_after_write` | `lost_after_write`：切完版本、断联那一刻 | 线上 D，没有记录 |
 | `lost_after_record` | `lost_after_record`：写完记录、断联那一刻 | 线上 D，有这次的记录（`sha` 是 D） |
 
-此外还有两种不靠注入、文件系统真的报错的情况：假生产里 `record` 是个目录（记录怎么写都会出错：退出 30、`touched` 为 true、
-`record` 为 null、`checks` 里 `record` 为 null，锁照样放掉）；假生产目录是只读的（锁加不上：退出 30，
+此外还有两种不靠注入、文件系统真的报错的情况：起跑前假生产里 `record` 就是个空目录（拿到锁后复核上一条部署记录就判得出，
+要在动生产之前停下：退出 30、`touched` 为 false、线上还是 L、`record` 为 null、目录原样、锁放掉；它和上面的
+`before_record_write` 互不代替）。「目录原样」按目录的身份核：契约测试建目录时把它的时间设成一个固定的旧值，结束时设备号、
+inode、修改时间、状态改变时间都要和建好时一样，而且目录是空的；删掉重建、换成别的目录、往里写过东西（哪怕又删掉）都对不上。
+另一种是假生产目录是只读的（锁加不上：退出 30，
 停在加锁这一步：只读挡不住改写已有的 `live_sha`，但锁没加上就不能接着切版本，假生产不能变，`touched` 不能是 true）。
 两种都要给出合规的最后一行 JSON。
 
@@ -373,12 +387,12 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 | `status`、`plan`、`deploy`、`verify`、`has-migrations` | 各子命令必须有的检查项和字段，字段之间不矛盾 |
 | `untouched` | 只读子命令、`deploy` 拒绝或说没动生产时，假生产没被改 |
 | `deploy-effect` | `deploy` 报出来的要么是 null 要么是真的：`target_sha` 是参数里的目标，`live_sha`、`record` 是 null 或等于命令结束时假生产里的值，报成功时线上版本真的是目标 |
-| `deploy-failure` | 动过生产后明确失败：退出 20，留 `failed` 记录，锁放掉 |
+| `deploy-failure` | 受理后、改线上之前明确失败：退出 20，留 `failed` 记录，锁放掉 |
 | `fault-hit` | 写路径的注入按约定停在断点上、顺序对、停住那一刻假生产是约定的样子、断联后不再有写入；不成立就是故障没触发，这个场景自己的断言不再判（通用规则和 `deploy-effect` 照常核） |
 | `stale-precheck` | 两次部署交错时，锁内重读发现线上变了就拒绝，不覆盖别人部署的版本 |
 | `unknown-on-fault`、`deadline` | 读不到、认不出、写不成时报未知；没读到的字段是 null，依赖它的检查项也是 null，不拿别处的值顶上；命令自带超时 |
 | `partial-read` | 一样没读成时，另外读成了的照常报 |
-| `descendant`、`default-branch`、`migrations`、`lock` | 三道闸各自真的拦得住；锁是原子的、部署中一直占着、结束放掉、不动别人的锁 |
+| `descendant`、`default-branch`、`migrations`、`lock` | 三道闸各自真的拦得住；锁是原子的、部署中一直占着、有结论或确定没动时放掉、结果不明时原样留着、不动别人的锁 |
 | `usage` | 用法错退出 2，不带任何读到的值 |
 | `expect-live` | 带了 `--expect-live` 时有 `live_expected`、和读到的线上版本对得上、对不上就在任何写操作之前拒绝；没带时没有这一项 |
 
@@ -389,7 +403,7 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 被测命令可以是仓里一层薄包装，把这几个变量接到真脚本的入口上（把 ssh 换成一个在假生产目录里执行的假 ssh、
 把代码仓路径指到夹具仓）。包装只管接线：后代检查、迁移检查、锁、JSON 和退出码必须出自真正的部署脚本，否则测的不是它。
 `DEPLOY_CONTRACT_*` 只有契约测试会设，真脚本里不要留「设了就跳过检查」的分支。假 ssh 要实现上面的出错注入、两个停顿点和
-五个断点。
+七个断点。
 合规参考实现见 `tests/deploy_contract_fakes/compliant.py`。被测命令在容器里跑：只能用 bash、git、python3 和镜像里的基础工具，
 不能联网装东西。
 
@@ -406,7 +420,7 @@ jobs:
       working-directory: ops
       groups: status                          # 七组都对齐后去掉这一行
       migration-path: packages/db/prisma/migrations/20990101000000_contract_test/migration.sql
-      # runner 标签（JSON），不设变量时是 GitHub 托管机；托管机用不了时把变量设成能跑 docker 的 x64 自托管标签数组
+      # runner 标签（JSON）：变量平时设成能跑 docker 的 x64 自托管标签数组；GitHub 托管机（变量没设或设成 "ubuntu-latest"）只作自托管故障时的备用
       runs-on: ${{ vars.DEPLOY_CONTRACT_RUNS_ON || '"ubuntu-latest"' }}
 ```
 
