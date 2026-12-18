@@ -1,29 +1,37 @@
 # 本仓自测：PR 上用本仓自己（同一提交）的 security.yml 跑一遍；deploy-contract.yml 拿本仓自带的
 # 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。本仓每个可复用工作流都要在这里调一次（tests/test_self_check.py 核）。
 # 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
+# 本仓的必过检查是 gate 和 security / security（组织规则集「必过检查（组织）」），两个都出自这个 workflow：
+# gate 汇总这里的全部 job，判定见文件末尾。draft PR 只跑轻检查（security、self-check-tests），gate 判红。
 name: self-check
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
 
+# 组名带事件名（照接入模板）；PR 上新推送取消旧 run。
 concurrency:
-  group: self-check-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# runs-on 读仓库变量，值是 JSON：标签数组或一个带引号的标签；不设变量时都跑 GitHub 托管机（本仓是公开仓，托管机免费）。
+# gate 读 CI_CONTROL_RUNS_ON；self-check-tests 读 CI_LIGHT_RUNS_ON；deploy-contract-tests 要 docker，读 CI_HEAVY_RUNS_ON，
+# 没设再看 CI_RUNS_ON；security 读 SECURITY_RUNS_ON（扫描器只有 x64 Linux 版）。deploy-contract / contract 的 runner
+# 由 deploy-contract.yml 自己固定在托管机，调用方切不走。
 jobs:
   security:
     permissions:
       contents: read
     uses: ./.github/workflows/security.yml
     with:
-      runs-on: '"ubuntu-latest"'
+      runs-on: ${{ vars.SECURITY_RUNS_ON || '"ubuntu-latest"' }}
       summary-detail: false
 
   deploy-contract:
+    if: github.event.pull_request.draft != true
     permissions:
       contents: read
     uses: ./.github/workflows/deploy-contract.yml
@@ -34,7 +42,8 @@ jobs:
 
   deploy-contract-tests:
     name: deploy-contract-tests
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft != true
+    runs-on: ${{ fromJSON(vars.CI_HEAVY_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -54,7 +63,7 @@ jobs:
 
   self-check-tests:
     name: self-check-tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_LIGHT_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -68,3 +77,62 @@ jobs:
 
       - name: 跑速度指标脚本的离线测试
         run: python3 -m unittest discover -s tests -p 'test_speed_metrics.py'
+
+  # gate 先按触发方式定出这次该跑哪些 job（REQUIRED），该跑的必须 success；不该跑的只认 skipped（不适用）或 success。
+  # 该跑的没跑、没结果、失败、取消、缺 job、needs 里有没登记的 job、触发方式认不出，都判红。draft PR 上一律判红：
+  # 重检查在 draft 上不跑，不判红的话 head 上会留一个绿的 gate。加 job 时同时加进 needs 和 REQUIRED / SKIP_REASON
+  # （tests/test_self_check.py 核 needs 和这里的 job 一一对上，并按各种结果组合跑这段判定）。
+  gate:
+    needs: [security, deploy-contract, deploy-contract-tests, self-check-tests]
+    if: always()
+    runs-on: ${{ fromJSON(vars.CI_CONTROL_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          event = os.environ.get("EVENT", "")
+          draft = os.environ.get("DRAFT") == "true"
+          LIGHT = {"security", "self-check-tests"}
+          HEAVY = {"deploy-contract", "deploy-contract-tests"}
+          REQUIRED = {"draft": LIGHT, "ready": LIGHT | HEAVY}
+          SKIP_REASON = {"draft": dict.fromkeys(HEAVY, "draft 只跑轻检查"), "ready": {}}
+          problems = []
+          mode = ("draft" if draft else "ready") if event == "pull_request" else ""
+          if not mode:
+              problems.append(f"触发方式「{event or '空'}」认不出（self-check 只在 pull_request 上跑）")
+          required, skip = REQUIRED.get(mode, LIGHT | HEAVY), SKIP_REASON.get(mode, {})
+          lines = [f"模式：{mode or '认不出'}（触发方式 {event or '空'}）", "", "| 检查 | 结果 |", "|---|---|"]
+          for name in sorted(LIGHT | HEAVY | set(needs), key=lambda n: (n not in needs, n)):
+              r = (needs.get(name) or {}).get("result") or ""
+              if name not in LIGHT | HEAVY:
+                  text, ok = f"失败（没在 gate 里登记，结果 {r or '空'}）", False
+              elif name not in needs:
+                  text, ok = "失败（缺这个 job）", False
+              elif r == "success":
+                  text, ok = "通过", True
+              elif r == "skipped" and name not in required:
+                  text, ok = f"不适用（{skip[name]}）", True
+              elif r == "skipped":
+                  text, ok = "失败（该跑却跳过了）", False
+              else:
+                  text, ok = f"失败（{r or '没有结果'}）", False
+              lines.append(f"| {name} | {text} |")
+              if not ok:
+                  problems.append(name)
+          if draft:
+              lines += ["", "draft PR：只跑了轻检查，gate 判红；转 ready 后跑全部检查。"]
+              problems.append("draft")
+          if problems:
+              lines += ["", "判红原因：" + "；".join(problems)]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          sys.exit(1 if problems else 0)
+          PY
