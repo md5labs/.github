@@ -1,5 +1,5 @@
 # 安全检查（md5labs 各仓共用的可复用工作流）。
-# 每个 PR、每次推默认分支、每周一定时跑一遍不调模型的确定性扫描，结果只进 job summary 和 artifact（不上传 SARIF，
+# 每个 PR、每次推默认分支、每周定时（北京时间周一 02:00 前后）跑一遍不调模型的确定性扫描，结果只进 job summary 和 artifact（不上传 SARIF，
 # 不需要任何仓库 secret）。判断逻辑在同仓 .github/scripts/security_checks.py（只用标准库，测试在 tests/test_security_checks.py），
 # 按本工作流自己的提交（job.workflow_sha）取这份脚本，不读被检查仓里的同名文件。
 # 整个工作流只有一个 job（security）：被检查仓完整检出一次（单独子目录 security-src，不留令牌），五项检查是这个 job 里
@@ -42,11 +42,13 @@
 #             没成功同样记「未完成」。各仓拿它当必过检查。
 #
 # 各仓的调用文件写法：
-#   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、每周一 schedule
+#   on: pull_request（默认分支，types 带 edited：新依赖闸要读 PR 描述，改描述要重跑）、push 默认分支、
+#       每周 schedule：周日 UTC 18:00 前后、避开整点（例如 cron '17 18 * * 0'，即北京周一 02:17，周一 09:00 的周检能看到结果）
 #   concurrency 只取消 PR 上的旧运行：cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 #   （推送上的运行要跑完，被取消的那次推送的新依赖不会再有人查）
 #   jobs.security.uses: md5labs/.github/.github/workflows/security.yml@<提交 SHA>
-#   with.runs-on: runner 标签（JSON 字符串）：自托管写标签数组，GitHub 托管机写 '"ubuntu-latest"'（只支持 x64 Linux）
+#   with.runs-on: runner 标签（JSON 字符串），读仓库变量、默认 GitHub 托管机：${{ vars.SECURITY_RUNS_ON || '"ubuntu-latest"' }}
+#     （切回自托管就把变量设成标签数组，如 ["self-hosted", "linux", "x64"]；托管机只支持 x64 Linux）
 # 检查名是「security / security」（调用方的 job id / 本文件的 job 名），PR 上只有这一个 check run。
 # 带明细的报告（summary-detail: true 时）合成一个 artifact：security-reports。
 #
