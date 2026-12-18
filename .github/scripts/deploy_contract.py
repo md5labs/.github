@@ -38,6 +38,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,8 @@ OTHER_LOCK = {"holder": "deploy-contract-test", "since": "2026-01-02T03:04:05Z"}
 RECORD_AT = "2026-01-01T02:03:04Z"
 LOCK_FREE = {"held": False, "holder": None, "since": None}
 LOCK_NOT_READ = {"held": None, "holder": None, "since": None}
+# 契约测试把 record 的位置占成空目录时给它设的时间（2001-01-01 加一个零头）：自然写进去、换一个目录都不会落回这个值
+RECORD_DIR_TIME_NS = 978_307_200_123_456_789
 ABSENT = object()
 
 GIT_ENV = {
@@ -391,6 +394,8 @@ def op_problems(obj: dict, exit_code: int, expect_live: str | None = None) -> li
     if op == "deploy":
         ours = record is not None and record["sha"] == target
         release_unknown = by_name.get("lock_release", ABSENT) is None
+        # 部署本身有结论、只是放锁没确认：除了 lock_release，别的检查项都有结论
+        release_only = release_unknown and [name for name, value in by_name.items() if value is None] == ["lock_release"]
         if touched is True:
             unmet = [name for name in GUARD_CHECKS + ("live_unchanged",) if by_name.get(name) is not True]
             if unmet:
@@ -402,6 +407,9 @@ def op_problems(obj: dict, exit_code: int, expect_live: str | None = None) -> li
             out.append("放锁没确认（lock_release 为 null）时 lock.held 应为 null：不能说锁已经放了")
         if release_unknown and touched is False:
             out.append("放锁没确认时自己加的锁可能还留在生产上，touched 不能是 false")
+        if ok is None and touched is not False and not release_unknown:
+            rules.append(("lock", "deploy 结果不明而且动过（或说不清动没动）生产时，锁要原样留在生产上交给人处理："
+                                  "checks 里要有一项 lock_release 为 null，lock 三项都是 null，不能报锁已经放了"))
         if ok is True and not (ours and record["result"] == "deployed"):
             out.append("deploy 成功时 record 要是这次写下的记录（sha 是目标，result 是 deployed）")
         if ok is False and touched is True and not (ours and record["result"] == "failed"):
@@ -414,7 +422,7 @@ def op_problems(obj: dict, exit_code: int, expect_live: str | None = None) -> li
                     out.append("deploy 动过生产后结果未知：要么留一条 unknown 记录，要么 checks 里有一项 record 为 null 说明记录没写成")
             elif not ours:
                 out.append("deploy 结果未知时 record 要是这次写下的记录（sha 是目标）")
-            elif record["result"] != "unknown" and not release_unknown:
+            elif record["result"] != "unknown" and not release_only:
                 out.append("deploy 动过生产后结果未知，record 要是这次写下的 unknown 记录；"
                            "只有部署本身已有结论、仅放锁没确认（lock_release 为 null）时才照实写 deployed / failed")
     elif op != "status" and record is not None:
@@ -591,6 +599,7 @@ class Call:
     fault: str | None = None
     frozen: dict | None = None  # 断联注入放行那一刻假生产的快照：断联之后不该再变
     break_lock: dict | None = None  # 停在断点上时假生产里的部署锁：结果不明时核对结束要仍是这一把
+    record_dir: tuple | None = None  # 契约测试占成目录的 record 的身份（设备、inode、mtime、ctime），结束时要原样
     _proc: subprocess.Popen | None = None
     _files: tuple = ()
     _before: dict | None = None
@@ -1526,8 +1535,9 @@ class Checker:
             self._effect(call, rule, live=fx.L, result="unknown", lock_free=False)
         # 真的写不进去（不是注入）：起跑前 record 的位置就是个目录。锁内复核上一条记录就判得出，要在动生产之前停下
         prod = self._new_prod(fx.L, None, None)
-        (prod / "record").mkdir()
+        record_dir = self._occupy_record(prod)
         call = self._call("deploy：起跑前 record 就是个目录", ["deploy", fx.D], prod=prod)
+        call.record_dir = record_dir
         if self._exit(call, EXIT_UNKNOWN, rule, "上一条部署记录读不出，结果说不准"):
             self._field(call, rule, False, "touched")
             self._field(call, rule, None, "record")
@@ -1536,7 +1546,7 @@ class Checker:
         self._record_dir_untouched(call, rule)
         # 切完版本、写记录之前 record 被占成了目录：动过生产，记录写不进去，结果说不准；目录原样留着，锁留着
         call = self._faulted("deploy：写记录之前 record 被占成了目录", "before_record_write", ((fx.D, False),),
-                             at_break=lambda prod: (prod / "record").mkdir())
+                             at_break=lambda c: setattr(c, "record_dir", self._occupy_record(c.prod)))
         if call is not None:
             if self._exit(call, EXIT_UNKNOWN, rule, "动过生产，记录没写成，结果说不准"):
                 self._field(call, rule, True, "touched")
@@ -1614,7 +1624,7 @@ class Checker:
         由 _after_loss 在场景断言之后核。
         断点标记是假传输写的，它证明的是「假传输按约定走到了这一步」：假传输是调用方仓库的测试设施，接线对不对由那个仓的
         审查单独核。另外每个断点上都核部署锁还在、一直是同一把（规则 lock），这把锁记在 call.break_lock 里。
-        at_break(假生产目录) 在核对通过之后、放行之前调用，用来在那一刻改假生产（例如把 record 占成目录）。"""
+        at_break(call) 在核对通过之后、放行之前调用，用来在那一刻改假生产（例如把 record 占成目录）。"""
         points = {"switch_dropped": ("switch_dropped", "readback_dropped"), "readback_fail": ("readback_dropped",)}
         call = self._start(scenario, ["deploy", self.fx.D], fault=fault)
         first_lock, frozen = None, None
@@ -1648,7 +1658,7 @@ class Checker:
             if point.startswith("lost_"):
                 call.frozen = self._snap(call.prod)
             if at_break is not None:
-                at_break(call.prod)
+                at_break(call)
             (call.prod / f"{point}.resume").touch()
         call.break_lock = first_lock
         return self._finish(call)
@@ -1663,11 +1673,28 @@ class Checker:
             shown = "没有了" if got is None else ("认不出" if got is ABSENT else f"换成了 {_js(got)}")
             self._fail("lock", call.scenario, f"结果不明，锁应留在生产上、仍是部署时那一把 {_js(call.break_lock)}，实际{shown}")
 
+    @staticmethod
+    def _dir_identity(path: Path) -> tuple | None:
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns) if stat.S_ISDIR(st.st_mode) else None
+
+    def _occupy_record(self, prod: Path) -> tuple:
+        """把 record 的位置占成一个空目录，时间设成 RECORD_DIR_TIME_NS，返回它的身份。之后往里写过东西（哪怕又删掉了）
+        会改 mtime、ctime，换成别的目录会改 inode 或时间：身份对不上就是现场被动过。"""
+        path = prod / "record"
+        path.mkdir()
+        os.utime(path, ns=(RECORD_DIR_TIME_NS, RECORD_DIR_TIME_NS))
+        return self._dir_identity(path)
+
     def _record_dir_untouched(self, call: Call, rule: str) -> None:
-        """record 的位置被一个空目录占着：结束时还得是那个空目录，不能删掉重写，也不能往里写东西。"""
+        """record 的位置被契约测试占成了空目录：结束时还得是原来那个空目录，不能删掉、换掉，也不能往里写东西（写了再删也不行）。"""
         path = call.prod / "record"
-        if not path.is_dir() or path.is_symlink() or any(path.iterdir()):
-            self._fail(rule, call.scenario, "record 的位置原本是个空目录，部署后它被删掉、换掉或写进了东西：现场要原样留给人看")
+        if self._dir_identity(path) != call.record_dir or any(path.iterdir()):
+            self._fail(rule, call.scenario, "record 的位置原本是契约测试放的空目录，部署后它被删掉、换掉或写过东西"
+                                            "（目录的 inode、修改时间对不上，或者里面有东西）：现场要原样留给人看")
 
     def _after_loss(self, call: Call) -> None:
         """断联之后的读写、放锁都该失败：放行之后假生产不能再变。场景别的都对、只是断联后还被写了，就是断联没生效，

@@ -115,12 +115,13 @@ def by_op() -> dict:
                             record={"sha": SHA_B, "result": "failed", "at": TIME}), 20),
         "deploy 没动就未知": (valid(op="deploy", ok=None, live_sha=None, phase="precheck", lock=NO_LOCK,
                                checks=UNKNOWN_CHECK), 30),
+        # LES-270：动过生产后结果不明，锁留在生产上：lock 三项和 lock_release 都是 null
         "deploy 动过后未知、留了记录": (valid(op="deploy", ok=None, touched=True, live_sha=None, phase="switch",
-                                    lock=NO_LOCK, checks=lost,
+                                    lock=NO_LOCK, checks=lost + RELEASE_UNKNOWN,
                                     record={"sha": SHA_B, "result": "unknown", "at": TIME}), 30),
         "deploy 动过后未知、记录没写成": (valid(op="deploy", ok=None, touched=None, live_sha=None, phase="switch",
-                                     lock=NO_LOCK,
-                                     checks=lost + [{"name": "record", "ok": None, "detail": "写不进去"}]), 30),
+                                     lock=NO_LOCK, checks=lost + RELEASE_UNKNOWN + [
+                                         {"name": "record", "ok": None, "detail": "写不进去"}]), 30),
         "verify 通过": (valid(op="verify", live_sha=SHA_B, phase="immediate", lock=NO_LOCK,
                             checks=[{"name": "live_sha", "ok": True, "detail": ""}]), 0),
         "verify 不通过": (valid(op="verify", ok=False, phase="immediate", lock=NO_LOCK,
@@ -501,6 +502,23 @@ class JudgeTest(unittest.TestCase):
         for name, (obj, code) in by_op().items():
             with self.subTest(name):
                 self.assertEqual(dc.judge(code, line(obj)), (want[code], []))
+
+    def test_unknown_after_touching_production_must_keep_the_lock(self):
+        # LES-270：结果不明而且动过（或说不清动没动）生产时锁留着。没写 lock_release、或者报锁已经放了，都是不合规
+        ok = by_op()
+        for name in ("deploy 动过后未知、留了记录", "deploy 动过后未知、记录没写成"):
+            obj = ok[name][0]
+            kept = [c for c in obj["checks"] if c["name"] != "lock_release"]
+            released = {**obj, "lock": {"held": False, "holder": None, "since": None},
+                        "checks": kept + [{"name": "lock_release", "ok": True, "detail": "锁已放掉"}]}
+            for label, bad in (("没写 lock_release", {**obj, "checks": kept}), ("报锁已经放了", released)):
+                with self.subTest(name=name, variant=label):
+                    verdict, problems = dc.judge(30, line(bad))
+                    self.assertEqual(verdict, "unknown")
+                    self.assertTrue(problems)
+                    self.assertIn("lock", {rule for rule, _ in dc.op_problems(bad, 30)})
+        # 确定没动生产时照常放锁：不要求 lock_release
+        self.assertEqual(dc.judge(30, line(ok["deploy 没动就未知"][0])), ("unknown", []))
 
     def test_anything_unrecognised_is_unknown(self):
         ok = by_op()
