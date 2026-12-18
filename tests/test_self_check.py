@@ -73,6 +73,7 @@ def gate_script() -> str:
 
 
 HEAVY = {"deploy-contract", "deploy-contract-tests"}
+HEAVY_IF = "    if: github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft != true)\n"
 
 
 class GateWiringTest(unittest.TestCase):
@@ -97,14 +98,21 @@ class GateWiringTest(unittest.TestCase):
                 self.assertEqual(runs_on[name] and runs_on[name].group(1), want)
         self.assertIn("      runs-on: ${{ vars.SECURITY_RUNS_ON || '\"ubuntu-latest\"' }}\n", jobs()["security"])
 
-    def test_draft_skips_only_heavy_jobs_and_reruns_on_ready(self):
+    def test_heavy_jobs_run_only_on_ready_pr_and_schedule(self):
         for name, body in jobs().items():
             with self.subTest(name):
-                skips = "    if: github.event.pull_request.draft != true\n" in body
-                self.assertEqual(skips, name in HEAVY)
-        types = re.search(r"(?m)^    types: \[([^\]]*)\]$", SELF_CHECK.read_text()).group(1)
+                self.assertEqual(HEAVY_IF in body, name in HEAVY)
+                self.assertEqual(bool(re.search(r"(?m)^    if:", body)), name in HEAVY | {"gate"})
+        text = SELF_CHECK.read_text()
+        types = re.search(r"(?m)^    types: \[([^\]]*)\]$", text).group(1)
         for t in ("ready_for_review", "converted_to_draft"):
             self.assertIn(t, types)
+
+    def test_triggers_push_main_and_weekly_schedule(self):
+        on = re.search(r"(?ms)^on:\n(.*?)(?=^\S)", SELF_CHECK.read_text()).group(1)
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["pull_request", "push", "schedule"])
+        self.assertIn("  push:\n    branches: [main]\n", on)
+        self.assertIn('    - cron: "47 18 * * 0"\n', on)
 
     def test_contract_tests_use_the_image_id_built_in_this_job(self):
         """deploy-contract-tests 可能落到共用 docker 的自托管 runner：测试要用本次构建出的镜像 ID，不用会被别的 run 重打的标签。"""
@@ -133,7 +141,7 @@ class GateWiringTest(unittest.TestCase):
 
     def test_concurrency_group_has_event_name(self):
         text = SELF_CHECK.read_text()
-        self.assertIn("  group: ${{ github.workflow }}-${{ github.event_name }}-", text)
+        self.assertIn("  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}\n", text)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", text)
 
 
@@ -201,8 +209,35 @@ class GateVerdictTest(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"| {name} | 失败（该跑却跳过了） |", out)
 
+    def test_push_runs_only_light_checks_and_is_green(self):
+        light_only = {name: "skipped" if name in HEAVY else "success" for name in gate_needs()}
+        code, out = self.gate(light_only, event="push")
+        self.assertEqual(code, 0, out)
+        self.assertIn("模式：push", out)
+        for name in HEAVY:
+            self.assertIn(f"| {name} | 不适用（推送 main 只跑 security 和快的自检） |", out)
+        for name in set(gate_needs()) - HEAVY:
+            for result in ("failure", "cancelled", "skipped", None):
+                with self.subTest(name=name, result=result):
+                    code, out = self.gate({**light_only, name: result}, event="push")
+                    self.assertEqual(code, 1, out)
+        for name in HEAVY:
+            with self.subTest(name):
+                code, out = self.gate({**light_only, name: "failure"}, event="push")
+                self.assertEqual(code, 1, "跑了就得通过")
+
+    def test_schedule_runs_everything(self):
+        code, out = self.gate(self.all_(), event="schedule")
+        self.assertEqual(code, 0, out)
+        self.assertIn("模式：schedule", out)
+        for name in gate_needs():
+            for result in ("failure", "cancelled", "skipped", None):
+                with self.subTest(name=name, result=result):
+                    code, out = self.gate({**self.all_(), name: result}, event="schedule")
+                    self.assertEqual(code, 1, out)
+
     def test_unknown_event_is_red(self):
-        for event in ("push", "workflow_dispatch", ""):
+        for event in ("workflow_dispatch", "pull_request_target", ""):
             with self.subTest(event):
                 code, out = self.gate(self.all_(), event=event)
                 self.assertEqual(code, 1, out)

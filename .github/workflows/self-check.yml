@@ -2,19 +2,26 @@
 # 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。本仓每个可复用工作流都要在这里调一次（tests/test_self_check.py 核）。
 # 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
 # 本仓的必过检查是 gate 和 security / security（组织规则集「必过检查（组织）」），两个都出自这个 workflow：
-# gate 汇总这里的全部 job，判定见文件末尾。draft PR 只跑轻检查（security、self-check-tests），gate 判红。
+# gate 汇总这里的全部 job，判定见文件末尾。按触发方式：ready PR 和每周定时跑全部；draft PR 只跑轻检查（security、
+# self-check-tests），gate 判红；推送 main（合并后）只跑 security 和快的自检。每周定时也是本仓的 security 周检。
 name: self-check
 
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+  schedule:
+    # 周日 UTC 18:47 = 北京周一 02:47，和各仓的 security 周检错开，周一 09:00 的周检能看到结果
+    - cron: "47 18 * * 0"
 
 permissions:
   contents: read
 
-# 组名带事件名（照接入模板）；PR 上新推送取消旧 run。
+# 组名带事件名（照接入模板）；PR 按编号成组、新推送取消旧 run。推送和定时按 run id 各自成组，
+# 不会互相替换排队中的 run（每次推送都要跑完 security，查新依赖）。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # runs-on 读仓库变量，值是 JSON：标签数组或一个带引号的标签；不设变量时都跑 GitHub 托管机（本仓是公开仓，托管机免费）。
@@ -31,7 +38,7 @@ jobs:
       summary-detail: false
 
   deploy-contract:
-    if: github.event.pull_request.draft != true
+    if: github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft != true)
     permissions:
       contents: read
     uses: ./.github/workflows/deploy-contract.yml
@@ -42,7 +49,7 @@ jobs:
 
   deploy-contract-tests:
     name: deploy-contract-tests
-    if: github.event.pull_request.draft != true
+    if: github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft != true)
     runs-on: ${{ fromJSON(vars.CI_HEAVY_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 40
     permissions:
@@ -80,7 +87,8 @@ jobs:
       - name: 跑速度指标脚本的离线测试
         run: python3 -m unittest discover -s tests -p 'test_speed_metrics.py'
 
-  # gate 先按触发方式定出这次该跑哪些 job（REQUIRED），该跑的必须 success；不该跑的只认 skipped（不适用）或 success。
+  # gate 先按触发方式定出这次该跑哪些 job（REQUIRED：ready PR、定时跑全部；draft PR、推送 main 只跑轻检查），该跑的必须
+  # success；不该跑的只认 skipped（不适用）或 success。
   # 该跑的没跑、没结果、失败、取消、缺 job、needs 里有没登记的 job、触发方式认不出，都判红。draft PR 上一律判红：
   # 重检查在 draft 上不跑，不判红的话 head 上会留一个绿的 gate。加 job 时同时加进 needs 和 REQUIRED / SKIP_REASON
   # （tests/test_self_check.py 核 needs 和这里的 job 一一对上，并按各种结果组合跑这段判定）。
@@ -103,12 +111,13 @@ jobs:
           draft = os.environ.get("DRAFT") == "true"
           LIGHT = {"security", "self-check-tests"}
           HEAVY = {"deploy-contract", "deploy-contract-tests"}
-          REQUIRED = {"draft": LIGHT, "ready": LIGHT | HEAVY}
-          SKIP_REASON = {"draft": dict.fromkeys(HEAVY, "draft 只跑轻检查"), "ready": {}}
+          REQUIRED = {"draft": LIGHT, "ready": LIGHT | HEAVY, "push": LIGHT, "schedule": LIGHT | HEAVY}
+          SKIP_REASON = {"draft": dict.fromkeys(HEAVY, "draft 只跑轻检查"),
+                         "push": dict.fromkeys(HEAVY, "推送 main 只跑 security 和快的自检")}
           problems = []
-          mode = ("draft" if draft else "ready") if event == "pull_request" else ""
+          mode = ("draft" if draft else "ready") if event == "pull_request" else event if event in ("push", "schedule") else ""
           if not mode:
-              problems.append(f"触发方式「{event or '空'}」认不出（self-check 只在 pull_request 上跑）")
+              problems.append(f"触发方式「{event or '空'}」认不出（self-check 只在 pull_request、push、schedule 上跑）")
           required, skip = REQUIRED.get(mode, LIGHT | HEAVY), SKIP_REASON.get(mode, {})
           lines = [f"模式：{mode or '认不出'}（触发方式 {event or '空'}）", "", "| 检查 | 结果 |", "|---|---|"]
           for name in sorted(LIGHT | HEAVY | set(needs), key=lambda n: (n not in needs, n)):
