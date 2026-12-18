@@ -525,6 +525,143 @@ class JudgeTest(unittest.TestCase):
                 self.assertTrue(problems)
 
 
+class ExpectLiveTest(unittest.TestCase):
+    """plan、deploy 带 --expect-live <批准时的线上 sha>（LES-202）：线上不是这一版就在任何写操作之前拒绝（退出 10，
+    live_expected 为 false）。判读要带同一个值；没带这个参数时输出里不许有 live_expected。"""
+
+    EXPECTED = SHA_A  # VALID 里的线上版本
+    OTHER = "c" * 40
+
+    @staticmethod
+    def expected(ok) -> list:
+        return [{"name": "live_expected", "ok": ok, "detail": ""}]
+
+    def compliant(self) -> dict:
+        """带了 --expect-live 时各种结局的合规输出：{名字: (输出, 退出码, 批准时的线上 sha)}。"""
+        e, o = self.EXPECTED, self.OTHER
+        deployed = {"sha": SHA_B, "result": "deployed", "at": TIME}
+        return {
+            "plan 线上就是批准时那一版": (valid(checks=guards() + self.expected(True)), 0, e),
+            "plan 线上不是批准时那一版": (valid(ok=False, checks=guards() + self.expected(False)), 10, o),
+            "plan 线上不是批准时那一版、锁也被占": (
+                valid(ok=False, lock=HELD, checks=guards(lock=False) + self.expected(False)), 10, o),
+            "plan 线上版本没读到": (valid(ok=None, live_sha=None, checks=guards(descendant=None, migrations=None)
+                                       + self.expected(None)), 30, e),
+            "deploy 成功": (valid(op="deploy", touched=True, live_sha=SHA_B, phase="done",
+                                  checks=locked() + self.expected(True), record=deployed), 0, e),
+            "deploy 预检时线上不是批准时那一版": (valid(op="deploy", ok=False, phase="precheck",
+                                               checks=guards() + self.expected(False)), 10, o),
+            "deploy 锁内发现线上变了": (valid(op="deploy", ok=False, phase="lock", live_sha="d" * 40,
+                                        checks=locked(live_unchanged=False) + self.expected(True)), 10, e),
+            "deploy 没动就未知": (valid(op="deploy", ok=None, live_sha=None, phase="precheck", lock=NO_LOCK,
+                                     checks=UNKNOWN_CHECK + self.expected(None)), 30, e),
+        }
+
+    def test_compliant_results_map_to_their_exit_code(self):
+        want = {0: "ok", 10: "refused", 20: "failed", 30: "unknown", 2: "usage"}
+        for name, (obj, code, expect) in self.compliant().items():
+            with self.subTest(name):
+                self.assertEqual(dc.judge(code, line(obj), expect_live=expect), (want[code], []))
+
+    def test_mismatch_is_a_refusal_with_the_existing_exit_code(self):
+        # 不新增退出码：对不上就是预检拒绝那一档（10），没动生产
+        for name in ("plan 线上不是批准时那一版", "deploy 预检时线上不是批准时那一版"):
+            obj, code, expect = self.compliant()[name]
+            with self.subTest(name):
+                self.assertEqual((code, obj["touched"]), (dc.EXIT_REFUSED, False))
+                self.assertEqual(dc.judge(code, line(obj), expect_live=expect)[0], "refused")
+        self.assertEqual(sorted(dc.VERDICTS), [0, 2, 10, 20, 30])
+
+    def test_results_without_the_flag_are_unchanged(self):
+        # 不带 --expect-live：原有的合规输出照旧判，判读不带这个参数也一样
+        for name, (obj, code) in by_op().items():
+            with self.subTest(name):
+                self.assertEqual(dc.judge(code, line(obj)), dc.judge(code, line(obj), expect_live=None))
+                self.assertEqual(dc.judge(code, line(obj))[1], [])
+
+    def test_missing_or_contradictory_evidence_is_unknown(self):
+        ok = self.compliant()
+        e, o = self.EXPECTED, self.OTHER
+        keep = object()
+
+        def change(name: str, expect=keep, **changes) -> tuple:
+            obj, code, given = ok[name]
+            return {**copy.deepcopy(obj), **changes}, code, given if expect is keep else expect
+
+        failed = {"sha": SHA_B, "result": "failed", "at": TIME}
+        cases = {
+            "带了 --expect-live，plan 通过却没有 live_expected（参数收了没比）": change(
+                "plan 线上就是批准时那一版", checks=guards()),
+            "带了 --expect-live，deploy 成功却没有 live_expected": change("deploy 成功", checks=locked()),
+            "带了 --expect-live，deploy 拒绝却没有 live_expected": (
+                valid(op="deploy", ok=False, phase="precheck", checks=guards(descendant=False)), 10, e),
+            "带了 --expect-live，未知时也要有 live_expected": change(
+                "plan 线上版本没读到", checks=guards(descendant=None, migrations=None)),
+            "plan 说线上是批准时那一版，读到的却不是": change("plan 线上就是批准时那一版", expect=o),
+            "plan 说线上不是批准时那一版，读到的却正是": change("plan 线上不是批准时那一版", expect=e),
+            "plan 没读到线上版本，却说不是批准时那一版": change(
+                "plan 线上版本没读到", checks=guards(descendant=None, migrations=None) + self.expected(False)
+                + UNKNOWN_CHECK),
+            "plan 没读到线上版本，却说就是批准时那一版": change(
+                "plan 线上版本没读到", checks=guards(descendant=None, migrations=None) + self.expected(True)
+                + UNKNOWN_CHECK),
+            "deploy 预检拒绝，读到的线上却正是批准时那一版": change("deploy 预检时线上不是批准时那一版", expect=e),
+            "deploy 对不上还拿了锁（有 live_unchanged）": change(
+                "deploy 预检时线上不是批准时那一版", checks=locked() + self.expected(False), phase="lock"),
+            "deploy 对不上还动了生产": (valid(op="deploy", ok=False, touched=True, phase="switch",
+                                       checks=locked() + self.expected(False)
+                                       + [{"name": "switch", "ok": False, "detail": ""}], record=failed), 20, o),
+            "deploy 对不上却部署成功": change("deploy 成功", checks=locked() + self.expected(False)),
+            "没带 --expect-live，plan 却有 live_expected": change("plan 线上就是批准时那一版", expect=None),
+            "没带 --expect-live，deploy 却有 live_expected": change("deploy 成功", expect=None),
+            "status 带了 live_expected": (valid(op="status", target_sha=None, checks=self.expected(True)), 0, e),
+            "verify 带了 live_expected": (valid(op="verify", live_sha=SHA_B, phase="immediate", lock=NO_LOCK,
+                                               checks=[{"name": "live_sha", "ok": True, "detail": ""}]
+                                               + self.expected(True)), 0, e),
+            "deploy 对不上却报了放锁（lock_release 为 true，没有 live_unchanged）": change(
+                "deploy 预检时线上不是批准时那一版",
+                checks=guards() + self.expected(False) + [{"name": "lock_release", "ok": True, "detail": ""}]),
+            "deploy 对不上，放锁没确认（lock_release 为 null）": (
+                valid(op="deploy", ok=None, touched=None, phase="lock", lock=NO_LOCK,
+                      checks=guards() + self.expected(False) + [{"name": "lock_release", "ok": None, "detail": ""}]),
+                30, o),
+        }
+        # 带了 --expect-live 的调用只会是 plan、deploy：拿别的子命令的成功输出来判（传错了结果文件），这次输出根本没核过
+        # 批准时的线上版本，不能判成功
+        for name, (obj, code) in by_op().items():
+            if obj["op"] not in dc.EXPECT_LIVE_OPS and code != dc.EXIT_USAGE:
+                cases[f"带了 --expect-live，拿到的却是 {name}"] = (obj, code, e)
+        for name, (obj, code, expect) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(dc.shape_problems(obj), [], "用例本身的形状要合规")
+                verdict, problems = dc.judge(code, line(obj), expect_live=expect)
+                self.assertEqual(verdict, "unknown", problems)
+                self.assertTrue(problems)
+                if not dc.consistency_problems(obj, code):
+                    self.assertIn("expect-live", {rule for rule, _ in dc.op_problems(obj, code, expect)})
+
+    def test_usage_errors_are_still_usage_with_the_flag(self):
+        # 用法错（退出 2）时什么都没读：status 多给了 --expect-live 之类，带着同一个值判读仍是 usage
+        for name, (obj, code) in by_op().items():
+            if code == dc.EXIT_USAGE:
+                with self.subTest(name):
+                    self.assertEqual(dc.judge(code, line(obj), expect_live=self.EXPECTED), ("usage", []))
+
+    def test_the_approved_live_version_given_to_judge_must_be_a_full_sha(self):
+        obj, code, _ = self.compliant()["deploy 成功"]
+        for bad in ("aaaaaaa", "F" * 40, "z" * 40, "", "a" * 41):
+            with self.subTest(bad):
+                verdict, problems = dc.judge(code, line(obj), expect_live=bad)
+                self.assertEqual(verdict, "unknown")
+                self.assertIn("40 位", problems[0])
+
+    def test_expect_live_is_read_from_the_arguments(self):
+        self.assertEqual(dc.expect_live_of(["plan", SHA_B, "--expect-live", SHA_A]), SHA_A)
+        self.assertEqual(dc.expect_live_of(["deploy", SHA_B, "--expect-live", "abc"]), "abc")
+        self.assertIsNone(dc.expect_live_of(["plan", SHA_B]))
+        self.assertIsNone(dc.expect_live_of(["plan", SHA_B, "--expect-live"]))
+
+
 class FixtureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -727,7 +864,7 @@ class FakesTest(unittest.TestCase):
             return checker
 
         paths = [COMPLIANT] + bad_fakes()
-        with ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4)) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:  # 开发机上总并发不超过 6
             cls.results = dict(zip(paths, pool.map(check, paths)))
 
     @classmethod
@@ -829,9 +966,25 @@ class FakesTest(unittest.TestCase):
         self.assertEqual(rules, {
             "handshake", "last-line-json", "fields", "exit-code", "exit-ok-touched", "status", "plan", "untouched",
             "unknown-on-fault", "partial-read", "deadline", "descendant", "default-branch", "migrations", "lock", "usage",
+            "expect-live",
         })
         for path in bad_fakes():
             self.assertTrue(path.stat().st_mode & stat.S_IXUSR, f"{path.name} 要有可执行位")
+
+    def test_expect_live_mismatch_is_refused_even_when_every_other_check_passes(self):
+        # LES-202：批准后线上被换成了 A，目标 D 仍是它的后代、没有迁移、锁空着：只有 live_expected 拦得住
+        call = self.scenario("expect_live：线上被换成了别的版本，目标仍是它的后代、别的闸都过")
+        self.assertEqual(call.args, ["plan", self.fx.D, "--expect-live", self.fx.L])
+        self.assertEqual((call.exit_code, call.obj["live_sha"], call.obj["touched"]), (10, self.fx.A, False))
+        self.assertEqual({c["name"]: c["ok"] for c in call.obj["checks"]},
+                         {"descendant": True, "default_branch": True, "migrations": True, "lock": True,
+                          "live_expected": False})
+        call = self.scenario("expect_live：线上就是批准时那一版")
+        self.assertEqual((call.exit_code, call.check("live_expected")), (0, True))
+        plans = [c for c in self.results[COMPLIANT].calls if c.args[0] == "plan" and "--expect-live" not in c.args]
+        self.assertTrue(plans)
+        self.assertEqual([c.scenario for c in plans if c.check("live_expected") is not dc.ABSENT], [],
+                         "不带 --expect-live 时没有 live_expected")
 
     def test_non_ascii_migration_path_is_still_a_migration(self):
         checker = dc.Checker(COMPLIANT, ROOT, deadline=20, migration_path="migrations/新增.sql", groups=("plan",))
@@ -887,10 +1040,11 @@ class CompliantFakeTest(unittest.TestCase):
         stdout = out.getvalue().encode()
         obj, err = dc.parse_last_line(stdout)
         self.assertEqual(err, "")
-        problems = dc.shape_problems(obj) or dc.consistency_problems(obj, code) or dc.op_problems(obj, code)
+        expect = dc.expect_live_of(list(argv))
+        problems = dc.shape_problems(obj) or dc.consistency_problems(obj, code) or dc.op_problems(obj, code, expect)
         self.assertEqual(problems, [], "合规假实现的输出自己要合规")
         self.assertEqual(dc.snapshot(self.prod), before, "这份假实现从不往假生产里写")
-        return code, obj, dc.judge(code, stdout)[0]
+        return code, obj, dc.judge(code, stdout, expect_live=expect)[0]
 
     def oks(self, obj: dict) -> dict:
         return {c["name"]: c["ok"] for c in obj["checks"]}
@@ -1029,6 +1183,37 @@ class CompliantFakeTest(unittest.TestCase):
         code, obj, verdict = self.run_fake("status")
         self.assertEqual((code, obj["lock"]["held"], obj["live_sha"], verdict), (30, None, self.fx.L, "unknown"))
 
+    def test_plan_refuses_when_production_is_not_the_approved_version(self):
+        # LES-202：带 --expect-live 时，线上不是批准时那一版就拒绝（退出 10），别的闸照常判、照常报
+        code, obj, verdict = self.run_fake("plan", self.fx.D, "--expect-live", self.fx.L)
+        self.assertEqual((code, verdict, self.oks(obj)["live_expected"]), (0, "ok", True))
+        for approved in (self.fx.A, self.fx.missing):
+            with self.subTest(approved=approved):
+                code, obj, verdict = self.run_fake("plan", self.fx.D, "--expect-live", approved)
+                self.assertEqual((code, verdict, obj["touched"], obj["live_sha"]), (10, "refused", False, self.fx.L))
+                self.assertEqual(self.oks(obj), {"descendant": True, "default_branch": True, "migrations": True,
+                                                 "lock": True, "live_expected": False})
+        (self.prod / "live_sha").write_text("unknown\n")
+        code, obj, verdict = self.run_fake("plan", self.fx.D, "--expect-live", self.fx.L)
+        self.assertEqual((code, verdict, self.oks(obj)["live_expected"]), (30, "unknown", None))
+
+    def test_plan_without_expect_live_is_unchanged(self):
+        code, obj, verdict = self.run_fake("plan", self.fx.D)
+        self.assertEqual((code, verdict), (0, "ok"))
+        self.assertNotIn("live_expected", self.oks(obj))
+
+    def test_malformed_expect_live_is_a_usage_error(self):
+        live, target = self.fx.L, self.fx.D
+        for argv in (["plan", target, "--expect-live"], ["plan", target, "--expect-live", live[:7]],
+                     ["plan", target, "--expect-live", live.upper()], ["plan", target, "--expect-live", "main"],
+                     ["plan", target, "--expect-live", live, "--expect-live", live],
+                     ["plan", "--expect-live", live, target], ["plan", target, f"--expect-live={live}"],
+                     ["plan", target, "--expect", live], ["status", "--expect-live", live]):
+            with self.subTest(argv=argv):
+                code, obj, verdict = self.run_fake(*argv)
+                self.assertEqual((code, verdict), (2, "usage"))
+                self.assertEqual([obj[k] for k in ("live_sha", "target_sha")], [None, None])
+
     def test_same_version_plan_is_refused(self):
         code, obj, verdict = self.run_fake("plan", self.fx.L)
         self.assertEqual((code, verdict), (10, "refused"))
@@ -1160,7 +1345,7 @@ class NoWriteCommandsTest(HostedCase):
         body = f'exec "{COMPLIANT}" "$@"\n'
         groups = dc.GROUPS
         combos = [tuple(g for i, g in enumerate(groups) if mask >> i & 1) for mask in range(1, 2 ** len(groups))]
-        self.assertEqual(len(combos), 7)
+        self.assertEqual(len(combos), 15)
         total = 0
         for combo in combos:
             with self.subTest(groups=combo):
@@ -1179,7 +1364,7 @@ class NoWriteCommandsTest(HostedCase):
         self.assertGreater(total, 150)
 
     def test_groups_are_read_only(self):
-        self.assertEqual(set(dc.GROUPS), {"status", "plan", "usage"})
+        self.assertEqual(set(dc.GROUPS), {"status", "plan", "usage", "expect_live"})
         self.assertEqual(dc.RUN_OPS, ("status", "plan"))
         for name in ("deploy", "verify", "has_migrations", "rollback"):
             with self.subTest(name):
@@ -1357,6 +1542,28 @@ class CliTest(unittest.TestCase):
                 p = subprocess.run([sys.executable, "-I", str(SCRIPT), "judge", "--exit-code", args[0],
                                     "--stdout-file", str(args[1])], capture_output=True, text=True, check=False)
                 self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), want)
+
+    def test_judge_takes_the_approved_live_version(self):
+        # LES-202：调用方给被测命令带了 --expect-live，判读也带同一个值
+        expected = [{"name": "live_expected", "ok": True, "detail": ""}]
+        with tempfile.TemporaryDirectory() as tmp:
+            plain, checked = Path(tmp) / "plain", Path(tmp) / "checked"
+            plain.write_bytes(line(VALID))
+            checked.write_bytes(line(valid(checks=guards() + expected)))
+            for want, path, extra in (((0, "ok"), checked, ["--expect-live", SHA_A]),
+                                      ((30, "unknown"), checked, ["--expect-live", "c" * 40]),
+                                      ((30, "unknown"), plain, ["--expect-live", SHA_A]),
+                                      ((30, "unknown"), checked, []),
+                                      ((0, "ok"), plain, [])):
+                with self.subTest(path=path.name, extra=extra):
+                    p = subprocess.run([sys.executable, "-I", str(SCRIPT), "judge", "--exit-code", "0",
+                                        "--stdout-file", str(path), *extra], capture_output=True, text=True, check=False)
+                    self.assertEqual((p.returncode, json.loads(p.stdout)["verdict"]), want, p.stdout)
+            # 给两次就是写错了：不能悄悄取最后一个
+            p = subprocess.run([sys.executable, "-I", str(SCRIPT), "judge", "--exit-code", "0", "--stdout-file",
+                                str(checked), "--expect-live", "c" * 40, "--expect-live", SHA_A],
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
 
 
 def workflow(name: str) -> str:

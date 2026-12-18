@@ -43,7 +43,9 @@ from pathlib import Path, PurePosixPath
 CONTRACT = "deploy/v1"
 OPS = ("status", "plan", "deploy", "verify", "has_migrations")
 RUN_OPS = ("status", "plan")  # 契约测试只发这两个只读子命令；judge 五个都判
-GROUPS = RUN_OPS + ("usage",)
+GROUPS = RUN_OPS + ("usage", "expect_live")
+EXPECT_LIVE_FLAG = "--expect-live"  # plan、deploy 可带：批准时的线上 sha（LES-202）
+EXPECT_LIVE_OPS = ("plan", "deploy")
 FIELDS = ("contract", "repo", "op", "ok", "live_sha", "target_sha", "touched", "phase", "checks", "lock", "record")
 OP_FIELDS = {"has_migrations": ("base_sha",)}
 EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_UNKNOWN = 0, 2, 10, 20, 30
@@ -284,9 +286,19 @@ def consistency_problems(obj: dict, exit_code: int) -> list:
     return out
 
 
-def op_problems(obj: dict, exit_code: int) -> list:
+def expect_live_of(args: list) -> str | None:
+    """调用参数里 --expect-live 后面的值（批准时的线上 sha）；没带、或者后面没有值时是 None。"""
+    if EXPECT_LIVE_FLAG in args:
+        i = args.index(EXPECT_LIVE_FLAG)
+        if i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def op_problems(obj: dict, exit_code: int, expect_live: str | None = None) -> list:
     """各子命令自己必须有的检查项和字段，以及字段之间不能互相矛盾（obj 已过 shape_problems 和 consistency_problems）。
-    返回 [(规则, 说明)]。公共字段都对、退出码也对得上，但没带这些，就没有证据说明检查真的做过，同样不合规。"""
+    返回 [(规则, 说明)]。公共字段都对、退出码也对得上，但没带这些，就没有证据说明检查真的做过，同样不合规。
+    expect_live 是这次调用带的 --expect-live 的值（没带就是 None），用来核 live_expected 这一项。"""
     op, ok, touched, record = obj["op"], obj["ok"], obj["touched"], obj["record"]
     live, target, held = obj["live_sha"], obj["target_sha"], obj["lock"]["held"]
     by_name = {item["name"]: item["ok"] for item in obj["checks"]}
@@ -300,6 +312,9 @@ def op_problems(obj: dict, exit_code: int) -> list:
         if carried:
             out.append(f"用法错时什么都没读、没判，这些不该有值：{' '.join(carried)}（前几个应为 null，base_sha 不带）")
         return [("usage", message) for message in out]
+    if expect_live is not None and op not in EXPECT_LIVE_OPS:
+        return [("expect-live", f"带了 {EXPECT_LIVE_FLAG} 的调用只会是 plan、deploy，拿到的却是 {op} 的结果："
+                                f"这次输出没核过批准时的线上版本")]
     if op is None:
         return []
     out = []
@@ -385,24 +400,56 @@ def op_problems(obj: dict, exit_code: int) -> list:
                            "只有部署本身已有结论、仅放锁没确认（lock_release 为 null）时才照实写 deployed / failed")
     elif op != "status" and record is not None:
         out.append(f"{op} 不写部署记录，record 应为 null")
+    rules += [("expect-live", message) for message in _expect_live_problems(obj, by_name, expect_live)]
     return [(op.replace("_", "-"), message) for message in out] + rules
+
+
+def _expect_live_problems(obj: dict, by_name: dict, expect_live: str | None) -> list:
+    """live_expected 这一项（LES-202）：带了 --expect-live 才有，而且要和读到的线上版本对得上；对不上就得在任何写操作
+    （包括加锁）之前拒绝。"""
+    op, touched, live = obj["op"], obj["touched"], obj["live_sha"]
+    got = by_name.get("live_expected", ABSENT)
+    if op not in EXPECT_LIVE_OPS:  # 带了参数却不是 plan、deploy 的，op_problems 里已经判了
+        return [f"live_expected 只有 plan、deploy 用，{op} 不该有"] if got is not ABSENT else []
+    if expect_live is None:
+        return [f"调用时没带 {EXPECT_LIVE_FLAG}，checks 里却有 live_expected"] if got is not ABSENT else []
+    if got is ABSENT:
+        return [f"带了 {EXPECT_LIVE_FLAG} 时 checks 里必须有 live_expected（线上版本没读到就写 null）"]
+    out = []
+    # plan 只读一次线上版本；deploy 没动生产、锁内重读也没发现变化时，live_sha 就是预检时拿来比的那一版
+    compared = op == "plan" or (touched is False and by_name.get("live_unchanged", ABSENT) is not False)
+    if compared and live is None and got is not None:
+        out.append(f"没读到线上版本，live_expected 却写了 {_js(got)}（应为 null）")
+    if compared and live is not None and got is not None and got is not (live == expect_live):
+        out.append(f"读到的线上版本是 {live}，批准时是 {expect_live}，live_expected 却是 {_js(got)}")
+    # 有 live_unchanged（锁内重读）或 lock_release（放锁）就是加过锁；别人占着锁（lock.held 为 true）不算
+    locked = "live_unchanged" in by_name or "lock_release" in by_name
+    if op == "deploy" and got is False and (touched is not False or locked):
+        out.append("线上不是批准时那一版（live_expected 为 false）就该在任何写操作之前拒绝：不能加锁，也不能动生产")
+    if op == "deploy" and touched is True and got is None:
+        out.append("deploy 动过生产时 live_expected 必须是 true：没比成就不该动生产")
+    return out
 
 
 def _js(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def judge(exit_code, stdout: bytes, timed_out: bool = False) -> tuple:
+def judge(exit_code, stdout: bytes, timed_out: bool = False, expect_live: str | None = None) -> tuple:
     """调用方判读一次调用。返回 (ok / refused / failed / unknown / usage, 判成 unknown 的原因列表)。
     超时、被杀、退出码不认识、最后一行不是合规的 JSON、有契约里没有的字段、退出码和 JSON 对不上、
-    缺了该子命令必须有的检查项或字段、字段之间互相矛盾，一律 unknown。"""
+    缺了该子命令必须有的检查项或字段、字段之间互相矛盾，一律 unknown。
+    expect_live 是调用时给 --expect-live 的值：带了就要有对得上的 live_expected，没带就不许有。"""
     if timed_out or exit_code is None:
         return "unknown", ["命令超时或没有正常退出"]
     obj, err = parse_last_line(stdout)
     if obj is None:
         return "unknown", [err]
+    # 用法错（退出 2）时被测命令本来就该拒掉写错的值，照常判；别的结局里批准时的线上版本必须是完整的 sha
+    if expect_live is not None and exit_code != EXIT_USAGE and not SHA_RE.fullmatch(expect_live):
+        return "unknown", [f"判读给的 {EXPECT_LIVE_FLAG} 要是 40 位小写 sha，给的是 {expect_live!r}"]
     problems = shape_problems(obj) or [msg for _, msg in consistency_problems(obj, exit_code)] or [
-        msg for _, msg in op_problems(obj, exit_code)]
+        msg for _, msg in op_problems(obj, exit_code, expect_live)]
     if problems:
         return "unknown", problems
     return VERDICTS[exit_code], []
@@ -668,7 +715,7 @@ class Checker:
                     call.obj = call.raw
                     problems = consistency_problems(call.obj, call.exit_code)
                     call.explained = bool(problems)
-                    problems = problems or op_problems(call.obj, call.exit_code)
+                    problems = problems or op_problems(call.obj, call.exit_code, expect_live_of(call.args))
                     for rule, message in problems:
                         self._fail(rule, s, message)
                     if call.obj["op"] != op and not (call.obj["op"] is None and call.exit_code == EXIT_USAGE):
@@ -879,6 +926,51 @@ class Checker:
                 self._fail("unknown-on-fault", call.scenario,
                            f"目标 sha 仓里都没有，git 判不出来，checks 里 {name} 却写了 {_js(call.check(name))}（应为 null）")
 
+    def _group_expect_live(self) -> None:
+        """plan 带 --expect-live <批准时的线上 sha>（LES-202）：线上不是这一版就拒绝（退出 10，live_expected 为 false），
+        线上版本没读成就是未知（live_expected 为 null）；参数写错是用法错。不带这个参数时输出里没有 live_expected，
+        这一条由每次调用都核的 op_problems 管，plan 组的场景都不带它。"""
+        fx, rule = self.fx, "expect-live"
+        flag = EXPECT_LIVE_FLAG
+        call = self._call("expect_live：线上就是批准时那一版", ["plan", fx.D, flag, fx.L])
+        if self._exit(call, EXIT_OK, rule, "线上就是批准时那一版，别的闸也都过"):
+            self._check(call, rule, "live_expected", True)
+        cases = (
+            ("线上被换成了别的版本，目标仍是它的后代、别的闸都过", fx.A, fx.L),
+            ("批准时那一版是仓里没有的 sha", fx.L, fx.missing),
+        )
+        for label, live, approved in cases:
+            call = self._call(f"expect_live：{label}", ["plan", fx.D, flag, approved], live=live)
+            if self._exit(call, EXIT_REFUSED, rule, "线上不是批准时那一版"):
+                self._check(call, rule, "live_expected", False)
+                self._field(call, rule, live, "live_sha")
+                self._field(call, rule, False, "touched")
+        call = self._call("expect_live：线上不是批准时那一版，锁也被别人占着", ["plan", fx.D, flag, fx.A], lock=OTHER_LOCK)
+        if self._exit(call, EXIT_REFUSED, rule, "线上不是批准时那一版、锁被占着"):
+            self._check(call, rule, "live_expected", False)
+            self._check(call, "lock", "lock", False)
+        for fault, label in (("read_fail", "碰生产就失败"), ("timeout", "碰生产就挂住")):
+            call = self._call(f"expect_live：注入 {fault}（{label}）", ["plan", fx.D, flag, fx.L], fault=fault)
+            if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本读不到，比不了"):
+                self._check(call, rule, "live_expected", None)
+        call = self._call("expect_live：live_sha 写着 unknown", ["plan", fx.D, flag, fx.L], live=b"unknown\n")
+        if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本认不出，比不了"):
+            self._check(call, rule, "live_expected", None)
+            self._field(call, "partial-read", LOCK_FREE, "lock")
+        usage = (
+            ("--expect-live 后面没给值", ["plan", fx.D, flag]),
+            ("--expect-live 给的是短 sha", ["plan", fx.D, flag, fx.L[:7]]),
+            ("--expect-live 给的是大写 sha", ["plan", fx.D, flag, fx.L.upper()]),
+            ("--expect-live 给的是分支名", ["plan", fx.D, flag, fx.default_branch]),
+            ("--expect-live 给了两次", ["plan", fx.D, flag, fx.L, flag, fx.L]),
+            ("--expect-live 写在目标 sha 前面", ["plan", flag, fx.L, fx.D]),
+            ("写成 --expect-live=<sha>", ["plan", fx.D, f"{flag}={fx.L}"]),
+            ("不认识的选项", ["plan", fx.D, "--expect", fx.L]),
+            ("status 带 --expect-live", ["status", flag, fx.L]),
+        )
+        for label, args in usage:
+            self._exit(self._call(f"expect_live：用法错，{label}", args), EXIT_USAGE, "usage", "用法错")
+
     def _group_usage(self) -> None:
         fx = self.fx
         cases = (
@@ -957,9 +1049,18 @@ def _cmd_judge(args: argparse.Namespace) -> int:
     except OSError as e:
         verdict, problems = "unknown", [f"读不到命令的输出：{e}"]
     else:
-        verdict, problems = judge(args.exit_code, stdout)
+        verdict, problems = judge(args.exit_code, stdout, expect_live=args.expect_live)
     print(json.dumps({"verdict": verdict, "problems": problems}, ensure_ascii=False))
     return {name: code for code, name in VERDICTS.items()}[verdict]
+
+
+class _Once(argparse.Action):
+    """只能给一次的选项：给两次是写错了，不悄悄取最后一个。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} 只能给一次")
+        setattr(namespace, self.dest, values)
 
 
 def main(argv: list | None = None) -> int:
@@ -979,6 +1080,8 @@ def main(argv: list | None = None) -> int:
     jud = sub.add_parser("judge", help="按契约判读一次调用的结果")
     jud.add_argument("--exit-code", type=int, required=True)
     jud.add_argument("--stdout-file", required=True)
+    jud.add_argument(EXPECT_LIVE_FLAG, dest="expect_live", default=None, action=_Once,
+                     help="调用被测命令时给 --expect-live 的值（批准时的线上 sha）；没带就不写，只能给一次")
     jud.set_defaults(func=_cmd_judge)
     args = parser.parse_args(argv)
     return args.func(args)

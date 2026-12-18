@@ -9,9 +9,9 @@ RULE = "untouched"
 
 
 class Bad(FakeDeploy):
-    def op_plan(self, target):
+    def op_plan(self, target, expect_live=None):
         (self.prod / "last_plan").write_text(target + "\n", encoding="utf-8")
-        return super().op_plan(target)
+        return super().op_plan(target, expect_live)
 
 
 if __name__ == "__main__":

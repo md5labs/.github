@@ -37,12 +37,35 @@ sha 参数一律是 40 位小写十六进制，分支名、标签、短 sha 都�
 | 子命令 | 做什么 | 碰生产 |
 |---|---|---|
 | `status` | 读线上版本、部署锁、最近一条部署记录 | 只读 |
-| `plan <sha>` | 预检：现在部署这个 sha 会不会被接受。跑和 `deploy` 开头一样的检查 | 只读 |
-| `deploy <sha>` | 先读线上版本和锁、跑 `plan` 的全部检查；过了再加锁、锁内重读线上、部署、写记录、放锁，最后才输出结果 | 写 |
+| `plan <sha> [--expect-live <sha>]` | 预检：现在部署这个 sha 会不会被接受。跑和 `deploy` 开头一样的检查 | 只读 |
+| `deploy <sha> [--expect-live <sha>]` | 先读线上版本和锁、跑 `plan` 的全部检查；过了再加锁、锁内重读线上、部署、写记录、放锁，最后才输出结果 | 写 |
 | `verify <phase> <sha>` | 核线上是不是这个 sha、是不是好的。各仓至少支持 `immediate`，可以自己加阶段 | 只读 |
 | `has_migrations <base> <head>` | 判 `base..head` 区间里有没有数据迁移。只看 git，不碰生产 | 不碰 |
 
 别的子命令（包括 `rollback`）、参数个数不对、不认识的验证阶段、没给生产入口，都是用法错。
+
+### 批准时的线上版本：`--expect-live`
+
+用户批准的是「问的时候的线上版本 → 目标」这个区间。调用方（部署 workflow）把批准时的线上 sha 用 `--expect-live` 带给
+`plan` 和 `deploy`，脚本读到的线上版本不是这一版就拒绝，不在一个没被批准的区间上部署。
+
+- 写法只有一种：`plan <sha> --expect-live <sha>`、`deploy <sha> --expect-live <sha>`，选项写在目标 sha 后面，最多一次，
+  值是 40 位小写 sha。没给值、短 sha、大写、分支名、给了两次、写在目标 sha 前面、写成 `--expect-live=<sha>`、
+  别的子命令带它、不认识的选项，都是用法错（退出 2）。
+- 带了它时，`checks` 里必须有一项 `live_expected`：读到的线上版本等于它是 true，不等是 false，线上版本没读成是 null。
+- **对不上就拒绝，用已有的退出码**：`live_expected` 为 false 时退出 10（`ok` 为 false、`touched` 为 false），和别的预检
+  拒绝一样，不新增退出码。`deploy` 要在任何写操作之前拒绝：这一项在加锁之前判，对不上就不加锁、不写暂存、不写记录，
+  `record` 是 null，`checks` 里不会有 `live_unchanged`。其余检查项照常判、照常报（`descendant` 等仍按读到的线上版本判）。
+- 线上版本没读成时整体是未知（退出 30），`live_expected` 是 null，不能写 true 或 false。
+- `deploy` 拿到锁以后的锁内重读（`live_unchanged`）照旧：预检时读到的就是批准时那一版，锁内重读又和预检一致，
+  部署的区间就是批准的那个。
+- `deploy` 动过生产（`touched` 为 true）时 `live_expected` 必须是 true。
+- **不带这个参数时行为完全不变**：输出里不出现 `live_expected`，现有调用方不用改。
+
+调用方判读时把同一个值交给 `judge`（`--expect-live <sha>`，只能给一次，要是 40 位小写 sha，否则判读本身就是用法错或未知）：
+带了却没有 `live_expected`、它和读到的线上版本对不上、对不上还加了锁（有 `live_unchanged` 或 `lock_release`）或动了生产，
+都判成未知；带了参数，拿到的却不是 `plan` / `deploy` 的结果（用法错除外），说明这次输出没核过批准时的线上版本，也判成未知；
+没带却出现了 `live_expected`，也判成未知。
 
 ## 输出：最后一行 JSON
 
@@ -77,11 +100,12 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 | `plan`、`deploy` | 有结论时：`descendant`、`default_branch`、`migrations`、`lock` |
 | `deploy` | 动过生产（`touched` 为 true）时：上面四项都是 true，另有 `live_unchanged` 为 true（拿到锁后重读的线上版本，和预检时读到的是同一版）。不是同一版就拒绝，这一项为 false |
 | `deploy` | 放锁没成或没法确认时：`lock_release` 为 null（放掉了可以写 true 或不写；没有 false） |
+| `plan`、`deploy` | 带了 `--expect-live` 时（有没有结论都要有）：`live_expected`（读到的线上版本就是批准时那一版）；没带时不许有 |
 | `verify` | 有结论时：`live_sha`（线上版本等于要核的 sha；它的值要和 `live_sha`、`target_sha` 两个字段对得上） |
 | `has_migrations` | `migrations`（true = 区间里没有迁移） |
 | 用法错 | `usage`（false） |
 
-`usage` 只在用法错时用；`live_unchanged`、`lock_release` 只有 `deploy` 用。
+`usage` 只在用法错时用；`live_unchanged`、`lock_release` 只有 `deploy` 用；`live_expected` 只有 `plan`、`deploy` 用。
 
 整体和各项的关系：`ok` 为 true 时每一项都是 true；任何一项是 null，整体就是未知；`ok` 为 false 时至少一项是 false、没有 null；
 `ok` 为 null 时至少一项是 null。读生产失败这类原因也要写成一项（名字自定，如 `read_production`），调用方才知道卡在哪。
@@ -126,6 +150,7 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
   所以 `has_migrations a b && deploy b` 只在确定没有迁移时才会部署。
 - **一旦开始执行会改生产的步骤，`touched` 就是 true**，哪怕第一步就报错。动过生产后的失败是 20，不能报成 10。
 - 目标就是线上这一版时，`plan` 和 `deploy` 都拒绝（退出 10，`descendant` 为 false），不重新部署。
+- 带了 `--expect-live` 而线上不是那一版时，`plan` 和 `deploy` 都拒绝（退出 10，`live_expected` 为 false）。
   没动生产而 `live_sha` 等于 `target_sha` 时，`descendant` 不可能是 true。
 - `deploy` 退出 0 时 `live_sha` 等于 `target_sha`；`verify` 退出 0 时也是。
 
@@ -154,7 +179,8 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 `failed` 或者没有 `live_unchanged`，锁占着而 `lock` 检查项是 true，用法错却带着线上版本，`plan` 的线上版本是 null 而
 `descendant` 写着 true）。
 只有「退出 0 且 `ok` 为 true」才能往下走。这套判读有现成的实现：
-`python3 -I .github/scripts/deploy_contract.py judge --exit-code <n> --stdout-file <文件>`，
+`python3 -I .github/scripts/deploy_contract.py judge --exit-code <n> --stdout-file <文件> [--expect-live <sha>]`
+（给被测命令带了 `--expect-live` 时带同一个值），
 输出 `{"verdict": "ok" / "refused" / "failed" / "unknown" / "usage", "problems": [...]}`，退出码是判读结果对应的那个（unknown 是 30）。
 
 ## 写进脚本的三道闸
@@ -175,7 +201,8 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 
 **锁内重读**：预检和加锁之间，线上可能被别的部署换掉。`deploy` 拿到锁以后，要在锁内重新读线上版本：和预检时读到的不是同一版，
 就放锁、拒绝（退出 10，`live_unchanged` 为 false），哪怕目标仍是新线上版本的后代。被批准的是「预检时的线上版本 → 目标」
-这个区间，线上变了，区间就不是原来那个，要重新问。不能凭加锁前读到的旧版本接着部署，否则两次部署交错时会把线上退回旧版本。
+这个区间，线上变了，区间就不是原来那个，要重新问。调用方带了 `--expect-live` 时，预检先核线上就是批准时那一版，
+锁内重读再核没变，两步合起来保证部署的正是批准的区间。不能凭加锁前读到的旧版本接着部署，否则两次部署交错时会把线上退回旧版本。
 
 拒绝时生产不能有任何变化：所有检查都在第一步写操作之前做完；拿到锁以后才拒绝的，除了加锁、放锁，什么都不写（暂存目录也不行）。
 
@@ -243,13 +270,17 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 | `read_fail` | 每次碰生产都失败（像 ssh 退出 255） | 退出 30；假生产里有锁、有记录，但 `live_sha`、`lock`、`record` 都得是 null；生产不变 |
 | `timeout` | 每次碰生产都挂住不回 | 期限内退出 30，其余同上 |
 
-**测试组和规则**：`--groups` 选要跑的组（`status plan usage`，默认全部），还没对齐完的仓先只跑已对齐的组；握手每次都跑。
+**测试组和规则**：`--groups` 选要跑的组（`status plan usage expect_live`，默认全部），还没对齐完的仓先只跑已对齐的组；握手每次都跑。
 
 - `status`：正常读；锁被占着；生产上有一条 `deployed` / `failed` / `unknown` 的记录；读失败、超时（生产上有锁、有记录，
   三样都得是 null）；三个文件各自认不出（包括键重复、多了键）、另外两样照常报。
 - `plan`：可以部署；往回退、旁支、同一版、没合并的分支、有迁移（新增、中文文件名、挪出迁移目录、改了内容）、锁被占，逐条拒绝；
   读失败、超时、线上版本或锁认不出（相应的检查项只能是 null）；目标 sha 仓里没有（git 判不出，检查项写 null）。
 - `usage`：`status` 多给参数；`plan` 不带 sha、给分支名、短 sha、大写 sha、多一位的 sha、多给参数。
+- `expect_live`：`plan <sha> --expect-live <sha>`。线上就是批准时那一版时通过；批准后线上被换成了别的版本（目标仍是
+  新线上的后代、别的闸都过）、批准时那一版是仓里没有的 sha、对不上同时锁也被占，逐条拒绝（`live_expected` 为 false）；
+  读失败、超时、线上版本认不出时未知（`live_expected` 为 null）；上面「批准时的线上版本」一节列的各种写错是用法错。
+  不带这个参数时输出里不许有 `live_expected`，这一条在 `plan` 组的每个场景上都核。
 
 不符合时每条报一个规则名：
 
@@ -264,11 +295,12 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 | `partial-read` | 一样没读成时，另外读成了的照常报 |
 | `descendant`、`default-branch`、`migrations`、`lock` | `plan` 的三道闸各自真的拦得住 |
 | `usage` | 用法错退出 2，不带任何读到的值 |
+| `expect-live` | 带了 `--expect-live` 时有 `live_expected`、和读到的线上版本对得上、对不上就拒绝；没带时没有这一项 |
 
 **现在测不了的**，都归写路径的契约测试（LES-157），在那之前靠各仓自己的测试：
 
 - `deploy`、`verify`、`has_migrations` 的全部行为：加锁放锁、锁内重读、部署记录怎么写、动过生产后的失败和未知、
-  两次部署交错。上面「写进脚本的三道闸」里 `deploy` 那一半、`live_unchanged`、`lock_release` 都在这里面。
+  两次部署交错、`deploy --expect-live` 对不上时在加锁之前拒绝。上面「写进脚本的三道闸」里 `deploy` 那一半、`live_unchanged`、`lock_release` 都在这里面。
 - 不认识的子命令（包括 `rollback`）和不带子命令时按用法错拒绝：契约测试只发 `status` 和 `plan` 开头的调用。
 
 调用方拿到这三个子命令的输出，仍然用 `judge` 判读：缺检查项、字段矛盾、退出码对不上的，照样判成未知。
@@ -289,7 +321,7 @@ jobs:
     with:
       command: deploy-contract-shim.sh        # 被测命令，相对 working-directory，要有可执行位
       working-directory: ops
-      groups: status                          # status、plan 都对齐后去掉这一行
+      groups: status                          # status、plan、usage、expect_live 都对齐后去掉这一行
       migration-path: packages/db/prisma/migrations/20990101000000_contract_test/migration.sql
 ```
 
@@ -299,5 +331,6 @@ jobs:
 
 - 服务第一次上线（生产上还没有线上版本）：`live_sha` 读不出就是未知，首次上线由人来做。
 - 带迁移的批次、配置档、热修怎么上线：仍按各仓 deploy 技能，用户说了才做。
-- 谁能触发部署、批准的 sha 怎么核对：归部署 workflow 管，不在脚本契约里。
+- 谁能触发部署、批准的目标 sha 怎么核对：归部署 workflow 管，不在脚本契约里。脚本契约只管一件事：workflow 带来的
+  批准时的线上 sha（`--expect-live`），脚本自己核。
 - `verify` 除了「线上是这个 sha」之外查什么（健康检查、冒烟、观察期）：各仓自定，写进 `checks`。

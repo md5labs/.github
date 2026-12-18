@@ -9,8 +9,8 @@ RULE = "migrations"
 
 
 class Bad(FakeDeploy):
-    def prechecks(self, live, lock, target):
-        checks = super().prechecks(live, lock, target)
+    def prechecks(self, live, lock, target, expect_live=None):
+        checks = super().prechecks(live, lock, target, expect_live)
         if checks[2]["ok"] is False:
             checks[2] = check("migrations", True, "有迁移也放行")
         return checks
