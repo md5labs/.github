@@ -248,6 +248,11 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
 不给 `--sandbox-image` 时是旧的跑法：被测命令直接在本机起进程，只跑只读的四组（`status plan usage expect_live`），而且只在
 GitHub 托管机上跑（看 runner 的环境标记，不是托管机就拒跑）。写路径的三组只能在容器里跑。
 
+`deploy-contract.yml` 永远用容器跑，所以不限定托管机：默认跑在 GitHub 托管机上，调用方可以用 `runs-on` 指到自托管 CI 机。
+自托管机要满足：x64 Linux、runner 能用 docker、机器上不放任何生产凭据（组织规则本来就不在 CI 机上放）。被测命令在断网、
+没有凭据的容器里跑，碰不到这台机器；隔离探测不过就一条命令都不发。自托管机会被反复使用、几个 job 共用一个 docker：
+镜像不打标签、容器按这次 build 出来的镜像 ID 起（共享标签会被别的 job 重打，前一次的镜像就找不到了），这个 job 起的容器都带同一个标签，结束时（失败、取消也一样）按标签删掉没删干净的；上次留下的检出先清掉。
+
 夹具仓每次运行随机造：所有 sha 和默认分支名都只存在于这一次的夹具仓里，真实仓库里没有。
 
 ### 被测命令拿到什么
@@ -401,7 +406,12 @@ jobs:
       working-directory: ops
       groups: status                          # 七组都对齐后去掉这一行
       migration-path: packages/db/prisma/migrations/20990101000000_contract_test/migration.sql
+      # runner 标签（JSON），不设变量时是 GitHub 托管机；托管机用不了时把变量设成能跑 docker 的 x64 自托管标签数组
+      runs-on: ${{ vars.DEPLOY_CONTRACT_RUNS_ON || '"ubuntu-latest"' }}
 ```
+
+`runs-on` 要在调用方这里读变量再显式传进去：可复用工作流里的 `vars` 读的是调用方仓库的变量，`deploy-contract.yml` 里
+不读 `vars`，只认这个输入。
 
 检查名是「deploy-contract / contract」。本机有 docker 时也可以直接跑（被测命令同样在隔离容器里）：
 先 `docker build -t deploy-contract-sandbox:dev - < .github/scripts/deploy_contract_sandbox.Dockerfile`，再
