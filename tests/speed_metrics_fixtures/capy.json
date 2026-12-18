@@ -38,6 +38,25 @@
     "closedAt": null
    },
    {
+    "id": "iss_EX-8",
+    "code": "EX-8",
+    "title": "Example EX-8",
+    "state": {
+     "id": "ist_Todo",
+     "name": "Todo",
+     "type": "open"
+    },
+    "labels": [
+     {
+      "id": "lbl_example",
+      "name": "example"
+     }
+    ],
+    "createdAt": "2026-12-10T00:00:00.000Z",
+    "updatedAt": "2026-12-18T00:30:00.000Z",
+    "closedAt": null
+   },
+   {
     "id": "iss_EX-5",
     "code": "EX-5",
     "title": "Example EX-5",
@@ -95,6 +114,25 @@
     "closedAt": "2026-12-17T10:00:00.000Z"
    },
    {
+    "id": "iss_EX-9",
+    "code": "EX-9",
+    "title": "Example EX-9",
+    "state": {
+     "id": "ist_Canceled",
+     "name": "Canceled",
+     "type": "closed"
+    },
+    "labels": [
+     {
+      "id": "lbl_example",
+      "name": "example"
+     }
+    ],
+    "createdAt": "2026-12-10T00:00:00.000Z",
+    "updatedAt": "2026-12-17T03:00:00.000Z",
+    "closedAt": "2026-12-17T03:00:00.000Z"
+   },
+   {
     "id": "iss_EX-6",
     "code": "EX-6",
     "title": "Example EX-6",
@@ -150,6 +188,219 @@
     "createdAt": "2026-12-16T15:59:59.000Z",
     "updatedAt": "2026-12-16T15:59:59.000Z",
     "closedAt": null
+   }
+  ]
+ },
+ "/issue-states": {
+  "items": [
+   {
+    "id": "ist_Needs you",
+    "name": "Needs you",
+    "type": "open"
+   },
+   {
+    "id": "ist_In review",
+    "name": "In review",
+    "type": "open"
+   },
+   {
+    "id": "ist_In progress",
+    "name": "In progress",
+    "type": "open"
+   },
+   {
+    "id": "ist_Waiting",
+    "name": "Waiting",
+    "type": "open"
+   },
+   {
+    "id": "ist_Todo",
+    "name": "Todo",
+    "type": "open"
+   },
+   {
+    "id": "ist_Backlog",
+    "name": "Backlog",
+    "type": "open"
+   },
+   {
+    "id": "ist_Done",
+    "name": "Done",
+    "type": "closed"
+   },
+   {
+    "id": "ist_Canceled",
+    "name": "Canceled",
+    "type": "closed"
+   }
+  ]
+ },
+ "/issues/EX-7/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-10T00:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": "EX-10",
+    "createdAt": "2026-12-17T04:00:00.000Z",
+    "from": "Todo",
+    "to": "Done"
+   },
+   {
+    "id": "iev_3",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-18T01:00:00.000Z",
+    "from": "Backlog",
+    "to": "Todo"
+   }
+  ]
+ },
+ "/issues/EX-8/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-10T00:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T05:00:00.000Z",
+    "from": "Todo",
+    "to": "Done"
+   },
+   {
+    "id": "iev_3",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-18T00:30:00.000Z",
+    "from": "Done",
+    "to": "Todo"
+   }
+  ]
+ },
+ "/issues/EX-5/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-10T00:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T16:00:00.000Z",
+    "from": "In progress",
+    "to": "Canceled"
+   }
+  ]
+ },
+ "/issues/EX-3/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T15:59:59.000Z"
+   }
+  ]
+ },
+ "/issues/EX-4/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-10T00:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T10:00:00.000Z",
+    "from": "Todo",
+    "to": "Done"
+   }
+  ]
+ },
+ "/issues/EX-9/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-10T00:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-15T00:00:00.000Z",
+    "from": "Todo",
+    "to": "Done"
+   },
+   {
+    "id": "iev_3",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T03:00:00.000Z",
+    "from": "Done",
+    "to": "Canceled"
+   }
+  ]
+ },
+ "/issues/EX-6/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T01:00:00.000Z"
+   },
+   {
+    "id": "iev_2",
+    "kind": "state_changed",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-17T02:00:00.000Z",
+    "from": "Todo",
+    "to": "Canceled"
+   }
+  ]
+ },
+ "/issues/EX-1/timeline": {
+  "items": [
+   {
+    "id": "iev_1",
+    "kind": "created",
+    "actor": null,
+    "issueCode": null,
+    "createdAt": "2026-12-16T16:00:00.000Z"
    }
   ]
  }

@@ -8,16 +8,18 @@
 口径：
   1. ready→合并：窗口内合并进默认分支的 PR，起点是合并前最后一次 ready_for_review 事件，没有就用 PR 创建时间，
      终点 merged_at，取中位数（偶数个取中间两个的平均）。Dependabot 和上游同步照算，JSON 里分开计数。
-  2. CI 推送→gate：窗口内创建、已跑完、带名叫 gate 的 job 的 pull_request run，起点 run 的 created_at，
-     终点 gate 的 completed_at（含排队；重跑的 run 取最新一次尝试的 gate）。剔掉：run 结论 cancelled、
-     run 创建时 PR 是 draft、gate 结论 cancelled、gate 没出结果（没完成或 skipped）。取 p50 / p90（最近秩法，见 percentile）。
-  3. 昨日开单 / 关单：北京时间前一天 00:00–24:00，带 --label 标签的 Capy issue 新建数，和 closedAt 落在那天、
-     现在仍是关闭状态（Done / Canceled）的数。没有 CAPY_API_KEY 时这一项是「不可用」，其余照常，退出码 0。
+  2. CI 推送→gate：窗口内创建、带名叫 gate 的 job 的 pull_request run，起点 run 的 created_at，终点 gate 的
+     completed_at（含排队；重跑过的 run 取第 1 次 attempt，即推送到第一次 gate 出结果）。剔掉：run（重跑过的看第 1 次
+     attempt）结论 cancelled、run 创建时 PR 是 draft、gate 结论 cancelled、gate 没出结果（没完成、skipped 或晚于 now）。
+     逐 run 判定。取 p50 / p90（最近秩法，见 percentile）。
+  3. 昨日开单 / 关单：北京时间前一天 00:00–24:00，带 --label 标签的 Capy issue 新建数，和那天从非关闭状态进入
+     Done / Canceled 的单数（按 issue 时间线，之后重开的照算）。没有 CAPY_API_KEY 时这一项是「不可用」，其余照常，退出码 0。
 
 只读：gh 只用「gh api <路径>」（默认 GET，不带 -X / -f / -F），Capy API 只发 GET。
+分页读到上限还没完、或 Actions 查询一秒内超过 1000 条时报错退出 1，不输出残缺的数；Capy 那一项翻页到上限时标「不可用」。
 PR 的 draft / ready 历史从仓级 issues/events 一次分页拉到窗口再往前一个窗口；更早创建的 PR 才单独拉 timeline。
-gh 调用数：1（仓）+ PR 列表页 + run 列表页 + 事件页 + 早于事件覆盖的 PR 各 1 + 每个要算的 run 各 1（jobs），
-不带 gate 的 workflow 只探最新一个 run。REST 没有跨 run 批量取 job 的接口，样本多的仓一次一百多次调用。"""
+gh 调用数：1（仓）+ PR 列表页 + run 列表页 + 事件页 + 早于事件覆盖的 PR 各 1 + 每个要算的提交 1（check-runs）
++ 每个重跑过的 run 2（attempts/1 和它的 jobs）。样本多的仓一次一百多次调用。"""
 
 from __future__ import annotations
 
@@ -37,7 +39,9 @@ from datetime import datetime, timedelta, timezone
 CAPY_API = "https://api.capy.ai/api/v1"
 CST = timezone(timedelta(hours=8))
 PER_PAGE = 100
-MAX_PAGES = 30
+MAX_PAGES = 100
+CAPY_MAX_PAGES = 50
+RUNS_QUERY_CAP = 1000
 DRAFT_EVENTS = ("ready_for_review", "convert_to_draft")
 UPSTREAM_BRANCH = re.compile(r"(?i)(^|/)(upstream|upstream-sync|sync-upstream)([-/_.]|$)")
 UPSTREAM_TITLE = re.compile(r"(?i)^\s*(\w+(\([^)]*\))?:\s*)?(merge|sync)\b.*\bupstream\b")
@@ -76,7 +80,9 @@ class GitHub:
             raise GhError(f"gh api {path} 失败：{(proc.stderr or '').strip()[:300]}")
         return json.loads(proc.stdout)
 
-    def pages(self, path: str, key: str | None = None):
+    def pages(self, path: str, key: str | None = None, strict: bool = True):
+        """逐页读到不满一页为止。翻到 MAX_PAGES 还满页：strict 时报错（宁可不出数也不出残缺的数），
+        否则就停在那里（只用于调用方自己能处理「没读完」的地方）。"""
         sep = "&" if "?" in path else "?"
         for page in range(1, MAX_PAGES + 1):
             data = self.get(f"{path}{sep}per_page={PER_PAGE}&page={page}")
@@ -84,6 +90,8 @@ class GitHub:
             yield from items
             if len(items) < PER_PAGE:
                 return
+        if strict:
+            raise GhError(f"gh api {path} 翻到 {MAX_PAGES} 页上限还没读完，数会不完整，不输出")
 
 
 def pr_kind(pr) -> str:
@@ -108,7 +116,7 @@ class Repo:
             self.pulls[pr["number"]] = pr
         self.events: dict[int, list] = {}
         self.covered_since = now
-        for ev in gh.pages(f"{base}/issues/events"):
+        for ev in gh.pages(f"{base}/issues/events", strict=False):
             at = parse_time(ev["created_at"])
             self.covered_since = min(self.covered_since, at)
             if at < horizon:
@@ -194,21 +202,47 @@ def ready_to_merge(repo: Repo, start: datetime, now: datetime, exclude: set[int]
     }
 
 
+def fetch_runs(gh: GitHub, start: datetime, end: datetime) -> list:
+    """窗口内的 pull_request run（不带 status 过滤，没跑完的按 gate 没出结果处理）。
+    带 created 过滤的查询 GitHub 只给前 1000 条：第一页的 total_count 超过就把时间段对半拆开再查。"""
+    runs, ranges = {}, [(start, end)]
+    while ranges:
+        a, b = ranges.pop()
+        created = urllib.parse.quote(f"{fmt_time(a)}..{fmt_time(b)}", safe=":")
+        path = f"repos/{gh.repo}/actions/runs?event=pull_request&created={created}"
+        first = gh.get(f"{path}&per_page={PER_PAGE}&page=1")
+        if first["total_count"] > RUNS_QUERY_CAP:
+            if b - a <= timedelta(seconds=1):
+                raise GhError(f"gh api {path} 一秒内的 run 超过 {RUNS_QUERY_CAP} 条，没法拆开查")
+            mid = (a + (b - a) / 2).replace(microsecond=0)
+            ranges += [(a, mid), (mid + timedelta(seconds=1), b)]
+            continue
+        items, page = first["workflow_runs"], 1
+        while True:
+            for r in items:
+                runs[r["id"]] = r
+            if len(items) < PER_PAGE:
+                break
+            page += 1
+            if page > MAX_PAGES:
+                raise GhError(f"gh api {path} 翻到 {MAX_PAGES} 页上限还没读完，数会不完整，不输出")
+            items = gh.get(f"{path}&per_page={PER_PAGE}&page={page}")["workflow_runs"]
+    return [r for r in runs.values() if start <= parse_time(r["created_at"]) <= end]
+
+
 def ci_to_gate(repo: Repo, start: datetime, now: datetime):
+    """逐 run 判定，不按 workflow 推断。没重跑过的 run：按提交拉一次名叫 gate 的 check run（同一提交上的
+    几个 run 共用这一次调用），用 check_suite_id 对到这个 run。重跑过的 run：口径是推送到第一次 gate 出结果，
+    取消与否和 gate 都看第 1 次 attempt（attempts/1 和 attempts/1/jobs）。gate 完成时间晚于 now 的算没出结果。"""
     gh = repo.gh
-    created_q = urllib.parse.quote(">=" + fmt_time(start), safe=":")
-    runs = [
-        r for r in gh.pages(f"repos/{gh.repo}/actions/runs?event=pull_request&status=completed&created={created_q}",
-                            "workflow_runs")
-        if start <= parse_time(r["created_at"]) <= now
-    ]
-    runs.sort(key=lambda r: r["created_at"], reverse=True)
+    runs = sorted(fetch_runs(gh, start, now), key=lambda r: r["created_at"], reverse=True)
     skipped = {k: [] for k in ("run_cancelled", "no_pr", "draft", "no_gate", "gate_cancelled", "gate_pending")}
-    gate_workflows, no_gate_workflows = set(), set()
+    gate_checks: dict[str, list] = {}
     samples = []
     for run in runs:
         created = parse_time(run["created_at"])
-        if run.get("conclusion") == "cancelled":
+        rerun = run.get("run_attempt", 1) > 1
+        if not rerun and run.get("conclusion") == "cancelled":
             skipped["run_cancelled"].append(run["id"])
             continue
         pr = repo.pr_for_run(run)
@@ -218,25 +252,31 @@ def ci_to_gate(repo: Repo, start: datetime, now: datetime):
         if repo.is_draft_at(pr, created):
             skipped["draft"].append(run["id"])
             continue
-        workflow = run.get("workflow_id")
-        if workflow in no_gate_workflows:
-            skipped["no_gate"].append(run["id"])
-            continue
-        jobs = gh.get(f"repos/{gh.repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page={PER_PAGE}")["jobs"]
-        gates = [j for j in jobs if j.get("name") == "gate"]
+        if rerun:
+            base = f"repos/{gh.repo}/actions/runs/{run['id']}/attempts/1"
+            if gh.get(base).get("conclusion") == "cancelled":
+                skipped["run_cancelled"].append(run["id"])
+                continue
+            gates = [j for j in gh.pages(f"{base}/jobs", "jobs") if j.get("name") == "gate"]
+        else:
+            sha = run["head_sha"]
+            if sha not in gate_checks:
+                gate_checks[sha] = list(gh.pages(
+                    f"repos/{gh.repo}/commits/{sha}/check-runs?check_name=gate&filter=all", "check_runs"))
+            gates = [c for c in gate_checks[sha]
+                     if c.get("name") == "gate" and (c.get("check_suite") or {}).get("id") == run.get("check_suite_id")]
         if not gates:
-            if workflow not in gate_workflows:
-                no_gate_workflows.add(workflow)
             skipped["no_gate"].append(run["id"])
             continue
-        gate_workflows.add(workflow)
         if any(g.get("conclusion") == "cancelled" for g in gates):
             skipped["gate_cancelled"].append(run["id"])
             continue
-        if any(not g.get("completed_at") or g.get("conclusion") in (None, "skipped") for g in gates):
+        if any(not g.get("completed_at") or g.get("conclusion") in (None, "skipped")
+               or parse_time(g["completed_at"]) > now for g in gates):
             skipped["gate_pending"].append(run["id"])
             continue
-        done = max(parse_time(g["completed_at"]) for g in gates)
+        last = max(gates, key=lambda g: g["completed_at"])
+        done = parse_time(last["completed_at"])
         samples.append({
             "run_id": run["id"],
             "pr": pr["number"],
@@ -244,7 +284,7 @@ def ci_to_gate(repo: Repo, start: datetime, now: datetime):
             "run_attempt": run.get("run_attempt", 1),
             "created_at": fmt_time(created),
             "gate_completed_at": fmt_time(done),
-            "gate_conclusion": gates[-1].get("conclusion"),
+            "gate_conclusion": last.get("conclusion"),
             "minutes": round((done - created).total_seconds() / 60, 1),
         })
     minutes = [s["minutes"] for s in samples]
@@ -257,6 +297,10 @@ def ci_to_gate(repo: Repo, start: datetime, now: datetime):
     }
 
 
+class CapyLimit(Exception):
+    pass
+
+
 def capy_get(path: str, params, key: str):
     url = CAPY_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
     req = urllib.request.Request(url, method="GET", headers={
@@ -265,7 +309,22 @@ def capy_get(path: str, params, key: str):
         return json.load(resp)
 
 
+def capy_pages(path: str, params, key: str, stop=None):
+    """按 cursor 翻页；stop(page) 为真就提前停。翻到 CAPY_MAX_PAGES 还没完就报 CapyLimit。"""
+    cursor = None
+    for _ in range(CAPY_MAX_PAGES):
+        page = capy_get(path, params + ([("cursor", cursor)] if cursor else []), key)
+        yield from page["items"]
+        cursor = page.get("cursor")
+        if not cursor or not page["items"] or (stop and stop(page)):
+            return
+    raise CapyLimit(f"{path} 翻到 {CAPY_MAX_PAGES} 页上限还没读完")
+
+
 def issue_counts(label: str, now: datetime):
+    """开单：createdAt 落在北京时间昨天。关单：昨天有「非关闭状态 → 关闭状态（Done / Canceled）」的
+    state_changed 事件，按单去重；之后又重开的照算，Done ↔ Canceled 互换不算新关单，子单的事件不算本单。
+    只给可能有这种事件的单拉时间线：昨天起更新过、昨天结束前创建、且不是在昨天之前就关掉的。"""
     today = now.astimezone(CST).replace(hour=0, minute=0, second=0, microsecond=0)
     day_start, day_end = today - timedelta(days=1), today
     result = {"label": label, "day": day_start.date().isoformat(), "available": False}
@@ -273,28 +332,28 @@ def issue_counts(label: str, now: datetime):
     if not key:
         return {**result, "reason": "没有 CAPY_API_KEY"}
     try:
-        label_id, params = None, []
-        while label_id is None:
-            page = capy_get("/issue-labels", params, key)
-            label_id = next((l["id"] for l in page["items"] if l["name"].lower() == label.lower()), None)
-            if label_id is None and not page.get("cursor"):
-                return {**result, "reason": f"Capy 没有标签 {label}"}
-            params = [("cursor", page.get("cursor"))]
+        label_id = next((l["id"] for l in capy_pages("/issue-labels", [], key) if l["name"].lower() == label.lower()), None)
+        if label_id is None:
+            return {**result, "reason": f"Capy 没有标签 {label}"}
+        closed_states = {s["name"] for s in capy_get("/issue-states", [], key)["items"] if s.get("type") == "closed"}
+        params = [("labelIds", label_id), ("status", "all"), ("order", "updated"), ("direction", "desc"), ("limit", "200")]
+        stop = lambda page: parse_time(page["items"][-1]["updatedAt"]) < day_start  # noqa: E731
         opened, closed = [], []
-        base = [("labelIds", label_id), ("status", "all"), ("order", "updated"), ("direction", "desc"), ("limit", "200")]
-        params = base
-        for _ in range(MAX_PAGES):
-            page = capy_get("/issues", params, key)
-            for issue in page["items"]:
-                if day_start <= parse_time(issue["createdAt"]) < day_end:
-                    opened.append(issue["code"])
-                if (issue["state"].get("type") == "closed" and issue.get("closedAt")
-                        and day_start <= parse_time(issue["closedAt"]) < day_end):
-                    closed.append(issue["code"])
-            items = page["items"]
-            if not page.get("cursor") or not items or parse_time(items[-1]["updatedAt"]) < day_start:
-                break
-            params = base + [("cursor", page["cursor"])]
+        for issue in list(capy_pages("/issues", params, key, stop)):
+            created = parse_time(issue["createdAt"])
+            if day_start <= created < day_end:
+                opened.append(issue["code"])
+            if parse_time(issue["updatedAt"]) < day_start or created >= day_end:
+                continue
+            if issue["state"].get("type") == "closed" and issue.get("closedAt") and parse_time(issue["closedAt"]) < day_start:
+                continue
+            events = capy_get(f"/issues/{urllib.parse.quote(issue['code'])}/timeline", [], key)["items"]
+            if any(e.get("issueCode") is None and e.get("kind") in ("state_changed", "status_changed")
+                   and e.get("to") in closed_states and e.get("from") not in closed_states
+                   and day_start <= parse_time(e["createdAt"]) < day_end for e in events):
+                closed.append(issue["code"])
+    except CapyLimit as exc:
+        return {**result, "reason": f"{exc}，数不完整"}
     except urllib.error.HTTPError as exc:
         return {**result, "reason": f"Capy API HTTP {exc.code}"}
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:

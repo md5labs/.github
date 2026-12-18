@@ -308,176 +308,6 @@
    }
   }
  ],
- "repos/md5labs/example/actions/runs?event=pull_request&status=completed&created=%3E%3D2026-12-11T02:00:00Z&per_page=100&page=1": {
-  "total_count": 12,
-  "workflow_runs": [
-   {
-    "id": 13,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "failure",
-    "created_at": "2026-12-17T00:00:00Z",
-    "updated_at": "2026-12-17T00:00:00Z",
-    "head_branch": "branch-17",
-    "pull_requests": [
-     {
-      "number": 17
-     }
-    ]
-   },
-   {
-    "id": 8,
-    "workflow_id": 200,
-    "name": "security",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-16T00:06:00Z",
-    "updated_at": "2026-12-16T00:06:00Z",
-    "head_branch": "dependabot/npm_and_yarn/left-pad-1.0.1",
-    "pull_requests": [
-     {
-      "number": 12
-     }
-    ]
-   },
-   {
-    "id": 2,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-16T06:00:05Z",
-    "updated_at": "2026-12-16T06:00:05Z",
-    "head_branch": "branch-17",
-    "pull_requests": [
-     {
-      "number": 17
-     }
-    ]
-   },
-   {
-    "id": 1,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "failure",
-    "created_at": "2026-12-16T03:00:00Z",
-    "updated_at": "2026-12-16T03:00:00Z",
-    "head_branch": "branch-17",
-    "pull_requests": [
-     {
-      "number": 17
-     }
-    ]
-   },
-   {
-    "id": 7,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-16T00:05:00Z",
-    "updated_at": "2026-12-16T00:05:00Z",
-    "head_branch": "dependabot/npm_and_yarn/left-pad-1.0.1",
-    "pull_requests": []
-   },
-   {
-    "id": 6,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "failure",
-    "created_at": "2026-12-15T00:20:00Z",
-    "updated_at": "2026-12-15T00:20:00Z",
-    "head_branch": "branch-10",
-    "pull_requests": []
-   },
-   {
-    "id": 5,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "cancelled",
-    "created_at": "2026-12-15T00:10:00Z",
-    "updated_at": "2026-12-15T00:10:00Z",
-    "head_branch": "branch-10",
-    "pull_requests": []
-   },
-   {
-    "id": 4,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-14T05:00:00Z",
-    "updated_at": "2026-12-14T05:00:00Z",
-    "head_branch": "branch-11",
-    "pull_requests": []
-   },
-   {
-    "id": 3,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "failure",
-    "created_at": "2026-12-14T03:30:00Z",
-    "updated_at": "2026-12-14T03:30:00Z",
-    "head_branch": "branch-11",
-    "pull_requests": []
-   },
-   {
-    "id": 10,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-12T10:00:00Z",
-    "updated_at": "2026-12-12T10:00:00Z",
-    "head_branch": "branch-18",
-    "pull_requests": []
-   },
-   {
-    "id": 9,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-12T01:00:00Z",
-    "updated_at": "2026-12-12T01:00:00Z",
-    "head_branch": "upstream-sync/v1.2",
-    "pull_requests": [],
-    "run_attempt": 2
-   },
-   {
-    "id": 11,
-    "workflow_id": 100,
-    "name": "CI",
-    "event": "pull_request",
-    "status": "completed",
-    "conclusion": "success",
-    "created_at": "2026-12-10T00:00:00Z",
-    "updated_at": "2026-12-10T00:00:00Z",
-    "head_branch": "branch-14",
-    "pull_requests": [
-     {
-      "number": 14
-     }
-    ]
-   }
-  ]
- },
  "repos/md5labs/example/issues/18/timeline?per_page=100&page=1": [
   {
    "event": "cross-referenced",
@@ -500,148 +330,366 @@
    "created_at": "2026-12-13T00:00:00Z"
   }
  ],
- "repos/md5labs/example/actions/runs/13/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
+ "repos/md5labs/example/actions/runs?event=pull_request&created=2026-12-11T02:00:00Z..2026-12-18T02:00:00Z&per_page=100&page=1": {
+  "total_count": 13,
+  "workflow_runs": [
    {
-    "name": "tests",
+    "id": 14,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
     "status": "completed",
-    "conclusion": "failure",
-    "started_at": "2026-12-17T00:01:00Z",
-    "completed_at": "2026-12-17T00:09:00Z"
+    "conclusion": "success",
+    "created_at": "2026-12-18T01:50:00Z",
+    "updated_at": "2026-12-18T03:05:00Z",
+    "head_branch": "branch-17",
+    "pull_requests": [
+     {
+      "number": 17
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1014,
+    "head_sha": "sha14"
    },
    {
+    "id": 13,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "failure",
+    "created_at": "2026-12-17T00:00:00Z",
+    "updated_at": "2026-12-17T00:00:00Z",
+    "head_branch": "branch-17",
+    "pull_requests": [
+     {
+      "number": 17
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1013,
+    "head_sha": "sha13"
+   },
+   {
+    "id": 8,
+    "workflow_id": 200,
+    "name": "security",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-16T00:06:00Z",
+    "updated_at": "2026-12-16T00:06:00Z",
+    "head_branch": "dependabot/npm_and_yarn/left-pad-1.0.1",
+    "pull_requests": [
+     {
+      "number": 12
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1008,
+    "head_sha": "sha7"
+   },
+   {
+    "id": 2,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-16T06:00:05Z",
+    "updated_at": "2026-12-16T06:00:05Z",
+    "head_branch": "branch-17",
+    "pull_requests": [
+     {
+      "number": 17
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1002,
+    "head_sha": "sha2"
+   },
+   {
+    "id": 1,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "failure",
+    "created_at": "2026-12-16T03:00:00Z",
+    "updated_at": "2026-12-16T03:00:00Z",
+    "head_branch": "branch-17",
+    "pull_requests": [
+     {
+      "number": 17
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1001,
+    "head_sha": "sha1"
+   },
+   {
+    "id": 7,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-16T00:05:00Z",
+    "updated_at": "2026-12-16T00:05:00Z",
+    "head_branch": "dependabot/npm_and_yarn/left-pad-1.0.1",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1007,
+    "head_sha": "sha7"
+   },
+   {
+    "id": 6,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "failure",
+    "created_at": "2026-12-15T00:20:00Z",
+    "updated_at": "2026-12-15T00:20:00Z",
+    "head_branch": "branch-10",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1006,
+    "head_sha": "sha6"
+   },
+   {
+    "id": 5,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "created_at": "2026-12-15T00:10:00Z",
+    "updated_at": "2026-12-15T00:10:00Z",
+    "head_branch": "branch-10",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1005,
+    "head_sha": "sha5"
+   },
+   {
+    "id": 4,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-14T05:00:00Z",
+    "updated_at": "2026-12-14T05:00:00Z",
+    "head_branch": "branch-11",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1004,
+    "head_sha": "sha4"
+   },
+   {
+    "id": 3,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "failure",
+    "created_at": "2026-12-14T03:30:00Z",
+    "updated_at": "2026-12-14T03:30:00Z",
+    "head_branch": "branch-11",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1003,
+    "head_sha": "sha3"
+   },
+   {
+    "id": 10,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-12T10:00:00Z",
+    "updated_at": "2026-12-12T10:00:00Z",
+    "head_branch": "branch-18",
+    "pull_requests": [],
+    "run_attempt": 1,
+    "check_suite_id": 1010,
+    "head_sha": "sha10"
+   },
+   {
+    "id": 9,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-12T01:00:00Z",
+    "updated_at": "2026-12-12T01:00:00Z",
+    "head_branch": "upstream-sync/v1.2",
+    "pull_requests": [],
+    "run_attempt": 2,
+    "check_suite_id": 1009,
+    "head_sha": "sha9"
+   },
+   {
+    "id": 11,
+    "workflow_id": 100,
+    "name": "CI",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "created_at": "2026-12-10T00:00:00Z",
+    "updated_at": "2026-12-10T00:00:00Z",
+    "head_branch": "branch-14",
+    "pull_requests": [
+     {
+      "number": 14
+     }
+    ],
+    "run_attempt": 1,
+    "check_suite_id": 1011,
+    "head_sha": "sha11"
+   }
+  ]
+ },
+ "repos/md5labs/example/commits/sha13/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
+   {
+    "id": 130,
     "name": "gate",
     "status": "in_progress",
     "conclusion": null,
     "started_at": "2026-12-17T00:09:00Z",
-    "completed_at": null
+    "completed_at": null,
+    "check_suite": {
+     "id": 1013
+    }
    }
   ]
  },
- "repos/md5labs/example/actions/runs/8/jobs?filter=latest&per_page=100": {
+ "repos/md5labs/example/commits/sha7/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
   "total_count": 1,
-  "jobs": [
+  "check_runs": [
    {
-    "name": "security",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-16T00:07:00Z",
-    "completed_at": "2026-12-16T00:09:00Z"
-   }
-  ]
- },
- "repos/md5labs/example/actions/runs/2/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
-   {
-    "name": "tests",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-16T06:01:00Z",
-    "completed_at": "2026-12-16T06:18:00Z"
-   },
-   {
-    "name": "gate",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-16T06:19:00Z",
-    "completed_at": "2026-12-16T06:20:05Z"
-   }
-  ]
- },
- "repos/md5labs/example/actions/runs/7/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
-   {
-    "name": "tests",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-16T00:06:00Z",
-    "completed_at": "2026-12-16T00:14:00Z"
-   },
-   {
+    "id": 70,
     "name": "gate",
     "status": "completed",
     "conclusion": "success",
     "started_at": "2026-12-16T00:14:30Z",
-    "completed_at": "2026-12-16T00:15:00Z"
+    "completed_at": "2026-12-16T00:15:00Z",
+    "check_suite": {
+     "id": 1007
+    }
    }
   ]
  },
- "repos/md5labs/example/actions/runs/6/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
+ "repos/md5labs/example/commits/sha2/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
    {
-    "name": "tests",
+    "id": 20,
+    "name": "gate",
     "status": "completed",
-    "conclusion": "failure",
-    "started_at": "2026-12-15T00:21:00Z",
-    "completed_at": "2026-12-15T00:30:00Z"
-   },
+    "conclusion": "success",
+    "started_at": "2026-12-16T06:19:00Z",
+    "completed_at": "2026-12-16T06:20:05Z",
+    "check_suite": {
+     "id": 1002
+    }
+   }
+  ]
+ },
+ "repos/md5labs/example/commits/sha6/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
    {
+    "id": 60,
     "name": "gate",
     "status": "completed",
     "conclusion": "cancelled",
     "started_at": "2026-12-15T00:30:00Z",
-    "completed_at": "2026-12-15T00:31:00Z"
+    "completed_at": "2026-12-15T00:31:00Z",
+    "check_suite": {
+     "id": 1006
+    }
    }
   ]
  },
- "repos/md5labs/example/actions/runs/4/jobs?filter=latest&per_page=100": {
+ "repos/md5labs/example/commits/sha4/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
+   {
+    "id": 40,
+    "name": "gate",
+    "status": "completed",
+    "conclusion": "failure",
+    "started_at": "2026-12-14T05:49:00Z",
+    "completed_at": "2026-12-14T05:50:00Z",
+    "check_suite": {
+     "id": 1004
+    }
+   }
+  ]
+ },
+ "repos/md5labs/example/commits/sha10/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
+   {
+    "id": 100,
+    "name": "gate",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-12T10:39:00Z",
+    "completed_at": "2026-12-12T10:40:00Z",
+    "check_suite": {
+     "id": 1010
+    }
+   }
+  ]
+ },
+ "repos/md5labs/example/commits/sha14/check-runs?check_name=gate&filter=all&per_page=100&page=1": {
+  "total_count": 1,
+  "check_runs": [
+   {
+    "id": 140,
+    "name": "gate",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-18T03:04:00Z",
+    "completed_at": "2026-12-18T03:05:00Z",
+    "check_suite": {
+     "id": 1014
+    }
+   }
+  ]
+ },
+ "repos/md5labs/example/actions/runs/9/attempts/1": {
+  "id": 9,
+  "run_attempt": 1,
+  "status": "completed",
+  "conclusion": "failure",
+  "created_at": "2026-12-12T01:00:00Z",
+  "updated_at": "2026-12-12T02:00:01Z"
+ },
+ "repos/md5labs/example/actions/runs/9/attempts/1/jobs?per_page=100&page=1": {
   "total_count": 2,
   "jobs": [
    {
     "name": "tests",
     "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-14T05:02:00Z",
-    "completed_at": "2026-12-14T05:45:00Z"
+    "conclusion": "failure",
+    "started_at": "2026-12-12T01:30:00Z",
+    "completed_at": "2026-12-12T01:59:00Z"
    },
    {
     "name": "gate",
     "status": "completed",
     "conclusion": "failure",
-    "started_at": "2026-12-14T05:49:00Z",
-    "completed_at": "2026-12-14T05:50:00Z"
-   }
-  ]
- },
- "repos/md5labs/example/actions/runs/10/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
-   {
-    "name": "tests",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-12T10:01:00Z",
-    "completed_at": "2026-12-12T10:38:00Z"
-   },
-   {
-    "name": "gate",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-12T10:39:00Z",
-    "completed_at": "2026-12-12T10:40:00Z"
-   }
-  ]
- },
- "repos/md5labs/example/actions/runs/9/jobs?filter=latest&per_page=100": {
-  "total_count": 2,
-  "jobs": [
-   {
-    "name": "tests",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-12T01:30:00Z",
-    "completed_at": "2026-12-12T02:29:00Z"
-   },
-   {
-    "name": "gate",
-    "status": "completed",
-    "conclusion": "success",
-    "started_at": "2026-12-12T02:29:30Z",
-    "completed_at": "2026-12-12T02:30:00Z"
+    "started_at": "2026-12-12T01:59:30Z",
+    "completed_at": "2026-12-12T02:00:00Z"
    }
   ]
  }
