@@ -416,7 +416,7 @@ jobs:
       working-directory: ops
       groups: status                          # 七组都对齐后去掉这一行
       migration-path: packages/db/prisma/migrations/20990101000000_contract_test/migration.sql
-      # runner 标签（JSON），不设变量时是 GitHub 托管机；托管机用不了时把变量设成能跑 docker 的 x64 自托管标签数组
+      # runner 标签（JSON）：变量平时设成能跑 docker 的 x64 自托管标签数组；GitHub 托管机（变量没设或设成 "ubuntu-latest"）只作自托管故障时的备用
       runs-on: ${{ vars.DEPLOY_CONTRACT_RUNS_ON || '"ubuntu-latest"' }}
 ```
 
