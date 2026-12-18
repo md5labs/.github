@@ -29,6 +29,8 @@
 #   with.groups: 还没对齐完的仓先只测已对齐的组（如 "status"），status、plan、usage、expect_live 都对齐后去掉这一项
 #   with.migration-path: 夹具仓里「带迁移的提交」新增的文件路径，要落在该仓判迁移的规则里
 # 检查名是「<调用方 job id> / contract」。和 gate 一样，它跑的是 PR 里的代码，结论只说明这份脚本守不守契约。
+# 测哪个提交（LES-207）：pull_request 下测 GitHub 生成的合并提交（PR head 合进 base），不是 PR head：PR 落后 base 时，
+# 测 head 会漏掉 base 上已有的改动，误红或误绿；push、workflow_dispatch 下测的是这次事件的提交，和以前一样。
 name: deploy-contract
 
 on:
@@ -71,13 +73,37 @@ jobs:
     permissions:
       contents: read
     steps:
-      # 检出到单独的子目录、不留令牌：被测命令是仓里的代码，不给它任何凭据
+      # 检出到单独的子目录、不留令牌：被测命令是仓里的代码，不给它任何凭据。
+      # github.sha：pull_request 下是合并提交（refs/pull/<n>/merge），push、workflow_dispatch 下是这次事件的提交
       - name: 检出被测仓
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           path: contract-src
           persist-credentials: false
+
+      # pull_request 下核对检出的确实是合并提交：就是 github.sha，两个父提交，第二个是 PR head；对不上就停，不往下测
+      - name: 核对测的是哪个提交
+        working-directory: contract-src
+        env:
+          EVENT: ${{ github.event_name }}
+          MERGE_SHA: ${{ github.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$EVENT" = pull_request ]; then
+            read -r first second extra <<<"$(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ')" || true
+            if [ "$actual" != "$MERGE_SHA" ] || [ "${second:-}" != "$PR_HEAD" ] || [ -n "${extra:-}" ]; then
+              echo "::error::检出的 $actual 不是 PR head $PR_HEAD 合进 base 的合并提交（父提交：${first:-无} ${second:-}），不测"
+              exit 1
+            fi
+            msg="测的是合并提交 $actual：PR head $PR_HEAD 合进 base $first"
+          else
+            msg="测的是 $EVENT 事件的提交 $actual"
+          fi
+          echo "$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 取契约测试脚本（本工作流同一提交的 .github/scripts）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
