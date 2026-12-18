@@ -18,7 +18,7 @@
 #     读不到 ~/.ssh 和 docker socket、没有多余的环境变量和 capability。探测不过，一条被测命令都不发；
 #   - 再握手（status），握手不过后面的命令一条都不发；某一次 deploy 出错，后面的 deploy 一条都不发；
 #   - 默认跑在 GitHub 托管机上；调用方可以用 runs-on 指到自托管 CI 机（要 x64 Linux、能用 docker、没有生产凭据，
-#     组织规则不在 CI 机上放生产密钥）。自托管机会复用：镜像按 Dockerfile 内容打标签，这个 job 起的容器都带同一个标签，
+#     组织规则不在 CI 机上放生产密钥）。自托管机会复用：容器按这次 build 出来的镜像 ID 起，这个 job 起的容器都带同一个标签，
 #     结束时（失败、取消也一样）按标签删掉没删干净的；上次留下的检出先清掉。本工作流不读任何 secret。
 # 被测命令怎么接假生产（DEPLOY_CONTRACT_PROD / DEPLOY_CONTRACT_REPO / DEPLOY_CONTRACT_FAULT / DEPLOY_CONTRACT_DEADLINE_S）
 # 见 docs/deploy-v1.md「契约测试」一节。被测命令可以是仓里一层只管接线的薄包装，后代检查、迁移检查、锁、JSON 和退出码
@@ -143,14 +143,15 @@ jobs:
           echo "DEPLOY_CONTRACT_TOOL=$RUNNER_TEMP/deploy-contract-tool/deploy_contract.py" >> "$GITHUB_ENV"
 
       # 镜像只装 bash、git、python3，基础镜像钉 digest；建镜像时不碰被测仓的任何文件（构建上下文是空的）。
-      # 标签按 Dockerfile 内容取：自托管机上几个 job 同时跑、用的 Dockerfile 版本不同，也不会互相覆盖。
-      # 这个 job 起的容器都带同一个随机标签，最后一步按它清理
+      # 自托管机上几个 job 共用一个 docker daemon，标签随时可能被别的 job 重建覆盖：跑容器只认这次 build 出来的镜像 ID，
+      # 标签（按 Dockerfile 内容取）只给人看、给构建缓存用。这个 job 起的容器都带同一个随机标签，最后一步按它清理
       - name: 建隔离容器的镜像
         run: |
           set -euo pipefail
           dockerfile="$RUNNER_TEMP/deploy-contract-tool/deploy_contract_sandbox.Dockerfile"
-          image="deploy-contract-sandbox:$(sha256sum "$dockerfile" | cut -c1-12)"
-          docker build -q -t "$image" - < "$dockerfile"
+          tag="deploy-contract-sandbox:$(sha256sum "$dockerfile" | cut -c1-12)"
+          image="$(docker build -q -t "$tag" - < "$dockerfile")"
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::docker build 没给出镜像 ID（输出：$image），不按标签跑"; exit 1; }
           echo "DEPLOY_CONTRACT_IMAGE=$image" >> "$GITHUB_ENV"
           echo "DEPLOY_CONTRACT_LABEL=deploy-contract.job=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >> "$GITHUB_ENV"
 

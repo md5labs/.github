@@ -1755,13 +1755,14 @@ class WiringTest(unittest.TestCase):
         self.assertNotIn("required: true", spec)
         self.assertRegex(text, r"(?m)^    runs-on: \$\{\{ fromJSON\(inputs\.runs-on\) \}\}$")
 
-    def fake_docker(self, tmp: Path, ps_output: str = "") -> tuple:
+    def fake_docker(self, tmp: Path, ps_output: str = "", build_output: str = "") -> tuple:
         """一个只记参数的假 docker。返回 (bin 目录, 日志路径)。"""
         bin_dir, log = tmp / "bin", tmp / "docker.log"
         bin_dir.mkdir()
         (bin_dir / "docker").write_text(
             "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
-            f"if [ \"$1\" = ps ]; then printf '%s' {shlex.quote(ps_output)}; fi\n", encoding="utf-8")
+            f"if [ \"$1\" = ps ]; then printf '%s' {shlex.quote(ps_output)}; fi\n"
+            f"if [ \"$1\" = build ]; then printf '%s' {shlex.quote(build_output)}; fi\n", encoding="utf-8")
         (bin_dir / "docker").chmod(0o755)
         return bin_dir, log
 
@@ -1773,23 +1774,35 @@ class WiringTest(unittest.TestCase):
                 "GITHUB_ENV": str(github_env), "RUNNER_TEMP": str(tmp), **env}
         return subprocess.run(["bash", "-c", script], cwd=tmp, env=full, capture_output=True, text=True, check=False)
 
-    def test_sandbox_image_tag_is_the_dockerfile_content_hash(self):
-        # 自托管机上几个 job 可能同时跑、用不同版本的 Dockerfile：固定的标签会互相覆盖，按内容打标签就不会
+    def build_sandbox_image(self, tmp: Path, build_output: str) -> tuple:
+        (tmp / "deploy-contract-tool").mkdir()
+        dockerfile = tmp / "deploy-contract-tool" / "deploy_contract_sandbox.Dockerfile"
+        dockerfile.write_bytes(dc.SANDBOX_DOCKERFILE.read_bytes())
+        bin_dir, log = self.fake_docker(tmp, build_output=build_output)
+        p = self.run_script("建隔离容器的镜像", tmp, bin_dir, log)
+        tag = "deploy-contract-sandbox:" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:12]
+        return p, tag, log, (tmp / "github_env").read_text().splitlines()
+
+    def test_sandbox_runs_on_the_image_id_this_job_built(self):
+        # 自托管机上几个 job 共用一个 docker daemon：标签会被别的 job 重建覆盖，跑容器只认这次 build 出来的镜像 ID
+        image_id = "sha256:" + "ab" * 32
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            (tmp / "deploy-contract-tool").mkdir()
-            dockerfile = tmp / "deploy-contract-tool" / "deploy_contract_sandbox.Dockerfile"
-            dockerfile.write_bytes(dc.SANDBOX_DOCKERFILE.read_bytes())
-            bin_dir, log = self.fake_docker(tmp)
-            p = self.run_script("建隔离容器的镜像", tmp, bin_dir, log)
+            p, tag, log, env_lines = self.build_sandbox_image(Path(tmp), image_id + "\n")
             self.assertEqual(p.returncode, 0, p.stderr)
-            tag = "deploy-contract-sandbox:" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:12]
             self.assertEqual(log.read_text().split(), ["build", "-q", "-t", tag, "-"])
-            env_lines = (tmp / "github_env").read_text().splitlines()
-            self.assertIn(f"DEPLOY_CONTRACT_IMAGE={tag}", env_lines)
+            self.assertIn(f"DEPLOY_CONTRACT_IMAGE={image_id}", env_lines)
+            self.assertNotIn(f"DEPLOY_CONTRACT_IMAGE={tag}", env_lines)
             labels = [l for l in env_lines if l.startswith("DEPLOY_CONTRACT_LABEL=")]
             self.assertEqual(len(labels), 1)
             self.assertRegex(labels[0], r"^DEPLOY_CONTRACT_LABEL=deploy-contract\.job=[0-9a-f]{16}$")
+
+    def test_build_without_an_image_id_stops_the_job(self):
+        # 拿不到镜像 ID 就不能退回按标签跑：那正是会跑到别的 job 镜像上的情形
+        for output in ("", "deploy-contract-sandbox:x\n", "sha256:" + "ab" * 31 + "\n"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                p, _, _, env_lines = self.build_sandbox_image(Path(tmp), output)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertFalse([l for l in env_lines if l.startswith("DEPLOY_CONTRACT_IMAGE=")])
 
     def test_leftover_containers_of_this_job_are_removed_even_on_failure(self):
         # 自托管机复用：被取消、超时的那次留下的容器按这个 job 的标签删掉，别的 job 的容器不碰
