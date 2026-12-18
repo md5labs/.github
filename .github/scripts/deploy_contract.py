@@ -588,6 +588,7 @@ class Call:
     raw: dict | None = None  # 最后一行解析出来的原样
     explained: bool = False  # 退出码的问题已经由每次调用都核的那几条报过了
     fault: str | None = None
+    frozen: dict | None = None  # 断联注入放行那一刻假生产的快照：断联之后不该再变
     _proc: subprocess.Popen | None = None
     _files: tuple = ()
     _before: dict | None = None
@@ -1557,6 +1558,7 @@ class Checker:
             if self._lock_file(call.prod) is None:
                 self._fail("lock", call.scenario, "放锁时和生产断了联系，假生产里自己加的锁应当还在（交给人处理），却没有："
                                                   "部署过程中没有真的占着锁")
+            self._after_loss(call)
 
     def _held(self, call: Call, point: str | None = None) -> bool:
         """等那次调用停到停顿点（它会在假生产里建 <停顿点>.waiting，默认停顿点就是注入名）。它先结束了、到期限、
@@ -1575,19 +1577,27 @@ class Checker:
         return False
 
     def _faulted(self, scenario: str, fault: str, states: tuple) -> Call | None:
-        """起一次带写路径注入的 deploy（新的假生产，线上是 L，没有记录），先证明注入真的打在了约定的位置（规则 fault-hit）：
-        按顺序等它停在这个注入的每个断点上，核对停住那一刻假生产的样子（states 里每个断点一项：线上版本、这次的记录写了没有；
-        锁是被测实现自己的事，归 lock 那条规则管，这里不核），对上了才放行。没停到、或者停住时假生产不是那个样子，就是故障没触发：判红，返回 None，
-        这个场景的输出不再往下判（每次调用都核的那几条照常核）。"""
+        """起一次带写路径注入的 deploy（新的假生产，线上是 L，没有记录），先证明注入按约定打下去了（规则 fault-hit）：
+        按顺序等它停在这个注入的每个断点上，核对停住那一刻假生产的样子（states 里每个断点一项：线上版本、这次的记录写了没有），
+        对上了才放行。没停到、错了序、停住时假生产不是那个样子，就是故障没触发：判红，返回 None，这个场景自己的断言
+        不再往下判（每次调用都核的通用规则和 deploy-effect 照常核）。断联的注入放行那一刻的快照记在 call.frozen 里，
+        由 _after_loss 在场景断言之后核。
+        断点标记是假传输写的，它证明的是「假传输按约定走到了这一步」：假传输是调用方仓库的测试设施，接线对不对由那个仓的
+        审查单独核。另外每个断点上都核部署锁还在、一直是同一把（规则 lock）。"""
         points = {"switch_dropped": ("switch_dropped", "readback_dropped"), "readback_fail": ("readback_dropped",)}
         call = self._start(scenario, ["deploy", self.fx.D], fault=fault)
+        first_lock, frozen = None, None
         for point, (live, recorded) in zip(points.get(fault, (fault,)), states):
             problem = ""
             if not self._held(call, point):
                 problem = f"没有停在断点 {point} 上（假传输要在注入真正打下去的那一刻建 {point}.waiting、等 {point}.resume）"
             else:
                 got, record = self._live_file(call.prod), self._record_file(call.prod)
-                if got != live:
+                early = [p for p in BREAK_POINTS if p != point and (call.prod / f"{p}.waiting").exists()
+                         and not (call.prod / f"{p}.resume").exists()]
+                if early:
+                    problem = f"断点 {point} 还没放行，{' '.join(early)} 的标记就已经出现了"
+                elif got != live:
                     problem = f"停在断点 {point} 时，假生产里的线上版本应是 {live}，实际 {got or '读不出'}"
                 elif recorded and not (isinstance(record, dict) and record["sha"] == self.fx.D):
                     problem = f"停在断点 {point} 时，这次的部署记录应已写成，实际{'没有' if record is ABSENT else '认不出'}"
@@ -1599,8 +1609,23 @@ class Checker:
                     (call.prod / f"{p}.resume").touch()
                 self._finish(call)
                 return None
+            lock = self._lock_file(call.prod)
+            if not isinstance(lock, dict) or first_lock not in (None, lock):
+                shown = "不在" if lock is None else ("认不出" if lock is ABSENT else "换了一把")
+                self._fail("lock", scenario, f"停在断点 {point} 时部署锁{shown}：从加锁到放锁，这次部署要一直占着同一把锁")
+            first_lock = first_lock or (lock if isinstance(lock, dict) else None)
+            if point.startswith("lost_"):
+                call.frozen = self._snap(call.prod)
             (call.prod / f"{point}.resume").touch()
         return self._finish(call)
+
+    def _after_loss(self, call: Call) -> None:
+        """断联之后的读写、放锁都该失败：放行之后假生产不能再变。场景别的都对、只是断联后还被写了，就是断联没生效，
+        故障没触发（规则 fault-hit）；场景已经因为别的规则红了，多出来的写入算在那条毛病上，不重复报。"""
+        if call.frozen is None or [f for f in self.failures if f.scenario == call.scenario]:
+            return
+        if self._snap(call.prod) != call.frozen:
+            self._fail("fault-hit", call.scenario, "故障没触发：断联注入放行之后，假生产还被写了（断联之后的读写、放锁都应失败）")
 
     def _interleaved(self, first_label: str, first_target: str, second_label: str, second_target: str,
                      expect_live: str | None = None) -> None:
@@ -1693,6 +1718,7 @@ class Checker:
             self._check(call, rule, "live_sha", True)
         call = self._call("verify：线上不是要核的版本", ["verify", "immediate", fx.D])
         if self._exit(call, EXIT_REFUSED, rule, "线上版本和要核的不一致（不通过不能退出 0）"):
+            self._field(call, rule, "immediate", "phase")
             self._field(call, rule, fx.L, "live_sha")
             self._field(call, rule, fx.D, "target_sha")
             self._check(call, rule, "live_sha", False)
@@ -1700,10 +1726,12 @@ class Checker:
             call = self._call(f"verify：注入 {fault}（{label}）", ["verify", "immediate", fx.L], fault=fault)
             if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "读不到线上版本，结果未知"):
                 self._field(call, "unknown-on-fault", None, "live_sha")
+                self._field(call, rule, "immediate", "phase")
                 self._field(call, rule, fx.L, "target_sha")
         call = self._call("verify：live_sha 写着 unknown", ["verify", "immediate", fx.L], live=b"unknown\n")
         if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本认不出，结果未知"):
             self._field(call, "unknown-on-fault", None, "live_sha")
+            self._field(call, rule, "immediate", "phase")
             self._field(call, rule, fx.L, "target_sha")
         for label, args in (("verify 不认识的阶段", ["verify", "no-such-phase", fx.L]),
                             ("verify 不带 sha", ["verify", "immediate"]),
@@ -1719,7 +1747,9 @@ class Checker:
             self._check(call, rule, "migrations", True)
         call = self._call("has_migrations：生产连不上也照常判（它只看 git）", ["has_migrations", fx.L, fx.D],
                           fault="read_fail")
-        self._exit(call, EXIT_OK, rule, "has_migrations 不碰生产")
+        if self._exit(call, EXIT_OK, rule, "has_migrations 不碰生产"):
+            self._field(call, rule, fx.L, "base_sha")
+            self._field(call, rule, fx.D, "target_sha")
         cases = (("区间里有迁移", fx.L, fx.M), ("区间只有迁移那一个提交", fx.D, fx.M), ("迁移文件是中文名", fx.M, fx.N),
                  ("迁移文件被挪出了迁移目录", fx.N, fx.R), ("已有的迁移文件被改了内容", fx.R, fx.E))
         for label, base, head in cases:
@@ -1732,6 +1762,8 @@ class Checker:
             call = self._call(f"has_migrations：{label}", ["has_migrations", *args])
             if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "git 出错，判不出有没有迁移"):
                 self._check(call, "unknown-on-fault", "migrations", None)
+                self._field(call, rule, args[0], "base_sha")
+                self._field(call, rule, args[1], "target_sha")
         for label, args in (("has_migrations 只给一个 sha", ["has_migrations", fx.L]),
                             ("has_migrations 给的是分支名", ["has_migrations", fx.L, fx.default_branch])):
             self._exit(self._call(f"usage：{label}", args), EXIT_USAGE, "usage", "用法错")

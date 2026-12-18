@@ -298,7 +298,7 @@ class SandboxRunTest(unittest.TestCase):
         rules = {base.rule_of(p) for p in write_path_fakes()}
         self.assertEqual(rules, {"deploy-effect", "deploy-failure", "stale-precheck", "lock", "untouched",
                                  "unknown-on-fault", "expect-live", "exit-ok-touched", "verify", "last-line-json",
-                                 "fault-hit"})
+                                 "fault-hit", "has-migrations"})
 
     def test_each_write_fault_stopped_at_its_breakpoints(self):
         # 故障有没有触发和输出对不对分开核：合规实现在每种写路径注入上都停在了约定的断点，契约测试核过那一刻再放行
