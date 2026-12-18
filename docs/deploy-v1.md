@@ -294,6 +294,9 @@ jobs:
 ```
 
 检查名是「deploy-contract / contract」。本机不能直接对被测脚本跑契约测试；改完推到 PR，由这个工作流在托管机上跑。
+pull_request 下测的是 GitHub 生成的合并提交（PR head 合进 base），不是 PR head，PR 落后 base 时也测的是合并后的代码；
+工作流先核对检出的确实是这个合并提交（第二个父提交是 PR head），对不上就不测。push、workflow_dispatch 下测这次事件的提交。
+PR 有冲突时 GitHub 不生成合并提交，pull_request 的工作流不会触发，先解决冲突。
 
 ## v1 不管的事
 

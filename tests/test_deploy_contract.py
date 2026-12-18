@@ -727,7 +727,7 @@ class FakesTest(unittest.TestCase):
             return checker
 
         paths = [COMPLIANT] + bad_fakes()
-        with ThreadPoolExecutor(max_workers=max(4, os.cpu_count() or 4)) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:  # 开发机上总并发不超过 6
             cls.results = dict(zip(paths, pool.map(check, paths)))
 
     @classmethod
@@ -1446,6 +1446,55 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(text.count("persist-credentials: false"), text.count("actions/checkout@"))
         _, script = step(text, self.STEP)
         self.assertNotIn("${{", script, "输入只经环境变量进脚本")
+
+    def test_pull_request_tests_the_merge_commit(self):
+        # LES-207：pull_request 下检出 GitHub 生成的合并提交（github.sha），不是 PR head；push、workflow_dispatch 不变
+        text = workflow("deploy-contract.yml")
+        checkout = re.search(r"- name: 检出被测仓\n(?:\s+.*\n)*?\s+ref: (.+)\n", text)
+        self.assertEqual(checkout.group(1).strip(), "${{ github.sha }}")
+        self.assertNotIn("pull_request.head.sha ||", text)
+        env_map, script = step(text, "核对测的是哪个提交")
+        self.assertEqual(env_map, {"EVENT": "${{ github.event_name }}", "MERGE_SHA": "${{ github.sha }}",
+                                   "PR_HEAD": "${{ github.event.pull_request.head.sha }}"})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, summary = Path(tmp) / "repo", Path(tmp) / "summary"
+            git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                                               check=True).stdout.strip()
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+            git("checkout", "-q", "-b", "pr")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "pr head")
+            head = git("rev-parse", "HEAD")
+            git("checkout", "-q", "main")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main 往前走了")
+            main = git("rev-parse", "HEAD")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge", "pr")
+            merge = git("rev-parse", "HEAD")
+
+            def run(at: str, event: str, merge_sha: str, pr_head: str) -> subprocess.CompletedProcess:
+                git("checkout", "-q", "--detach", at)
+                summary.write_text("")
+                env = {**os.environ, "EVENT": event, "MERGE_SHA": merge_sha, "PR_HEAD": pr_head,
+                       "GITHUB_STEP_SUMMARY": str(summary)}
+                return subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True,
+                                      check=False)
+
+            p = run(merge, "pull_request", merge, head)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn(f"测的是合并提交 {merge}：PR head {head} 合进 base {main}", summary.read_text())
+            for name, args in {"检出的是 PR head（以前的做法）": (head, "pull_request", merge, head),
+                               "合并提交的第二个父提交不是 PR head": (merge, "pull_request", merge, main),
+                               "检出的不是 github.sha": (main, "pull_request", merge, head)}.items():
+                with self.subTest(name):
+                    p = run(*args)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("::error::", p.stdout)
+            for event in ("push", "workflow_dispatch"):
+                with self.subTest(event):
+                    p = run(main, event, main, "")
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn(f"测的是 {event} 事件的提交 {main}", summary.read_text())
 
     def test_self_check_calls_the_workflow_from_a_non_default_directory(self):
         text = workflow("self-check.yml")
