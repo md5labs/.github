@@ -158,9 +158,7 @@ def sandbox_image(case: unittest.TestCase) -> str:
             if p.returncode != 0:
                 problem = "建不了隔离容器的镜像：" + p.stderr.decode("utf-8", "replace")[-500:]
     if problem:
-        if os.environ.get("DEPLOY_CONTRACT_REQUIRE_SANDBOX") == "1":
-            case.fail(problem)
-        case.skipTest(problem)
+        case.fail(problem + "（写路径的用例和工作流接线都要 docker，不跳过）")
     _IMAGE.append(image)
     return image
 

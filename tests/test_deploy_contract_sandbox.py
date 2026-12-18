@@ -8,7 +8,7 @@
     没被判红的场景和合规实现表现一样（SandboxRunTest），覆盖交错部署、放锁失联、真的写不进去、迁移判定、deploy --expect-live。
 
 要 docker。镜像用 .github/scripts/deploy_contract_sandbox.Dockerfile 建（DEPLOY_CONTRACT_SANDBOX_IMAGE 可以指定现成的）。
-本机没有 docker 时这些用例跳过；设了 DEPLOY_CONTRACT_REQUIRE_SANDBOX=1（CI 里设了）就判失败，不许跳过。"""
+本机没有 docker 时这些用例判失败，不跳过。"""
 
 from __future__ import annotations
 
