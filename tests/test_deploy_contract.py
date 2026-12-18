@@ -1755,13 +1755,13 @@ class WiringTest(unittest.TestCase):
         self.assertNotIn("required: true", spec)
         self.assertRegex(text, r"(?m)^    runs-on: \$\{\{ fromJSON\(inputs\.runs-on\) \}\}$")
 
-    def fake_docker(self, tmp: Path, ps_output: str = "", build_output: str = "") -> tuple:
+    def fake_docker(self, tmp: Path, ps_output: str = "", build_output: str = "", ps_exit: int = 0) -> tuple:
         """一个只记参数的假 docker。返回 (bin 目录, 日志路径)。"""
         bin_dir, log = tmp / "bin", tmp / "docker.log"
         bin_dir.mkdir()
         (bin_dir / "docker").write_text(
             "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
-            f"if [ \"$1\" = ps ]; then printf '%s' {shlex.quote(ps_output)}; fi\n"
+            f"if [ \"$1\" = ps ]; then printf '%s' {shlex.quote(ps_output)}; exit {ps_exit}; fi\n"
             f"if [ \"$1\" = build ]; then printf '%s' {shlex.quote(build_output)}; fi\n", encoding="utf-8")
         (bin_dir / "docker").chmod(0o755)
         return bin_dir, log
@@ -1780,18 +1780,18 @@ class WiringTest(unittest.TestCase):
         dockerfile.write_bytes(dc.SANDBOX_DOCKERFILE.read_bytes())
         bin_dir, log = self.fake_docker(tmp, build_output=build_output)
         p = self.run_script("建隔离容器的镜像", tmp, bin_dir, log)
-        tag = "deploy-contract-sandbox:" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:12]
-        return p, tag, log, (tmp / "github_env").read_text().splitlines()
+        return p, log, (tmp / "github_env").read_text().splitlines()
 
     def test_sandbox_runs_on_the_image_id_this_job_built(self):
-        # 自托管机上几个 job 共用一个 docker daemon：标签会被别的 job 重建覆盖，跑容器只认这次 build 出来的镜像 ID
+        # 自托管机上几个 job 共用一个 docker daemon：跑容器只认这次 build 出来的镜像 ID，而且不打标签。
+        # 同一份 Dockerfile 的两次构建打同一个标签时，containerd 存储下后一次会让前一次的镜像 ID 找不到
         image_id = "sha256:" + "ab" * 32
         with tempfile.TemporaryDirectory() as tmp:
-            p, tag, log, env_lines = self.build_sandbox_image(Path(tmp), image_id + "\n")
+            p, log, env_lines = self.build_sandbox_image(Path(tmp), image_id + "\n")
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(log.read_text().split(), ["build", "-q", "-t", tag, "-"])
-            self.assertIn(f"DEPLOY_CONTRACT_IMAGE={image_id}", env_lines)
-            self.assertNotIn(f"DEPLOY_CONTRACT_IMAGE={tag}", env_lines)
+            self.assertEqual(log.read_text().split(), ["build", "-q", "-"])
+            self.assertEqual([l for l in env_lines if l.startswith("DEPLOY_CONTRACT_IMAGE=")],
+                             [f"DEPLOY_CONTRACT_IMAGE={image_id}"])
             labels = [l for l in env_lines if l.startswith("DEPLOY_CONTRACT_LABEL=")]
             self.assertEqual(len(labels), 1)
             self.assertRegex(labels[0], r"^DEPLOY_CONTRACT_LABEL=deploy-contract\.job=[0-9a-f]{16}$")
@@ -1800,7 +1800,7 @@ class WiringTest(unittest.TestCase):
         # 拿不到镜像 ID 就不能退回按标签跑：那正是会跑到别的 job 镜像上的情形
         for output in ("", "deploy-contract-sandbox:x\n", "sha256:" + "ab" * 31 + "\n"):
             with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
-                p, _, _, env_lines = self.build_sandbox_image(Path(tmp), output)
+                p, _, env_lines = self.build_sandbox_image(Path(tmp), output)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertFalse([l for l in env_lines if l.startswith("DEPLOY_CONTRACT_IMAGE=")])
 
@@ -1822,6 +1822,16 @@ class WiringTest(unittest.TestCase):
             p = self.run_script("删掉这个 job 留下的容器", tmp, bin_dir, log, DEPLOY_CONTRACT_LABEL="")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertFalse(log.exists(), "没有标签（镜像都没建成）就什么都不删")
+
+    def test_container_cleanup_fails_when_docker_cannot_list_them(self):
+        # 列不出容器（连不上 docker）时不能当成「没有容器」悄悄成功：留下的容器没人知道
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            bin_dir, log = self.fake_docker(tmp, ps_output="c1\n", ps_exit=1)
+            p = self.run_script("删掉这个 job 留下的容器", tmp, bin_dir, log, DEPLOY_CONTRACT_LABEL="deploy-contract.job=ab")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("::error::", p.stdout + p.stderr)
+            self.assertEqual(log.read_text().splitlines(), ["ps -aq --filter label=deploy-contract.job=ab"])
 
     def test_stale_tool_checkout_is_removed_before_checking_out(self):
         # 自托管机复用工作区：上次中途退出留下的稀疏检出先删掉，再检出
