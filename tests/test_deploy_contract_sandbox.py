@@ -297,7 +297,26 @@ class SandboxRunTest(unittest.TestCase):
     def test_write_path_fakes_cover_the_rules_that_matter(self):
         rules = {base.rule_of(p) for p in write_path_fakes()}
         self.assertEqual(rules, {"deploy-effect", "deploy-failure", "stale-precheck", "lock", "untouched",
-                                 "unknown-on-fault", "expect-live", "exit-ok-touched", "verify", "last-line-json"})
+                                 "unknown-on-fault", "expect-live", "exit-ok-touched", "verify", "last-line-json",
+                                 "fault-hit"})
+
+    def test_each_write_fault_stopped_at_its_breakpoints(self):
+        # 故障有没有触发和输出对不对分开核：合规实现在每种写路径注入上都停在了约定的断点，契约测试核过那一刻再放行
+        want = {
+            "deploy：切版本那一步失败": ("write_fail",),
+            "deploy：切版本没落到生产上，回读也没回": ("switch_dropped", "readback_dropped"),
+            "deploy：切完版本后回读那一次失败": ("readback_dropped",),
+            "deploy：切完版本后和生产断了联系": ("lost_after_write",),
+            "deploy：写完记录后和生产断了联系（放锁失联）": ("lost_after_record",),
+        }
+        for name, points in want.items():
+            with self.subTest(name):
+                after = self.scenario(name).after
+                stopped = {p for p in dc.BREAK_POINTS if f"{p}.waiting" in after}
+                self.assertEqual(stopped, set(points))
+                self.assertTrue({f"{p}.resume" for p in points} <= set(after))
+        call = self.scenario("deploy：切版本没落到生产上，回读也没回")
+        self.assertEqual((call.exit_code, call.obj["live_sha"], call.obj["record"]["result"]), (30, None, "unknown"))
 
 
 def _write_fake_case(path: Path):

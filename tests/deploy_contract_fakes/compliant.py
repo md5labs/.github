@@ -11,6 +11,7 @@ DEPLOY_CONTRACT_FAULT 注入出错（这一层相当于各仓接线时换上的�
   switch_dropped                  切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回
   lost_after_write、lost_after_record  切完版本后、写完记录后和生产断了联系（之后的读写、放锁都失败）
   hold_before_lock、hold_after_lock    停在加锁前、加锁后，建 <停顿点>.waiting，等契约测试建 <停顿点>.resume 再走
+写路径的五种注入真正打下去的那一刻也这样停一下（断点，见 stop）：契约测试核对那一刻的假生产，证明注入真的打在约定的位置。
 没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
 一次读失败不影响别的：线上版本、锁、部署记录各读各的，读成了的照常报，没读成的写 null，整体是未知。
 迁移规则：区间里新增、修改、删除、移入、移出的文件，只要有一头的路径落在名叫 migrations 的目录下，就算有迁移。
@@ -156,9 +157,14 @@ class FakeDeploy:
         return data
 
     def hold(self, point: str) -> None:
-        """契约测试的交错场景：停在这一点，等对面放行（等到期限还没人放行就接着跑）。"""
-        if self.fault != point:
-            return
+        """契约测试的交错场景：注入的是这个停顿点才停。"""
+        if self.fault == point:
+            self.stop(point)
+
+    def stop(self, point: str) -> None:
+        """停在这一点，等对面放行（等到期限还没人放行就接着跑）。写路径的注入真正打下去时，在这几个断点上停：
+        write_fail（切版本那次写被拒）、switch_dropped（切版本那次写被吞）、readback_dropped（切完后回读那一次被丢）、
+        lost_after_write、lost_after_record（断联那一刻）。"""
         (self.prod / f"{point}.waiting").touch()
         end = time.monotonic() + self.deadline
         while not (self.prod / f"{point}.resume").exists() and time.monotonic() < end:
@@ -168,6 +174,7 @@ class FakeDeploy:
         if self.drop_next_read:
             self.transport()
             self.drop_next_read = False
+            self.stop("readback_dropped")
             raise ProdError("回读线上版本没回")
         text = self.read_file("live_sha")
         if text is None:
@@ -220,11 +227,18 @@ class FakeDeploy:
             return False
         return True
 
+    def lose_link(self) -> None:
+        """和生产断了联系，停在断联那一刻（断点名就是注入名）。"""
+        self.lost = True
+        self.stop(self.fault)
+
     def write_live(self, target: str) -> None:
         self.transport()
         if self.fault == "write_fail":
+            self.stop("write_fail")
             raise StepFailed("切到新版本那一步失败（假生产拒写 live_sha）")
         if self.fault == "switch_dropped":
+            self.stop("switch_dropped")
             self.drop_next_read = True  # 写被吞掉了，这边看来却是成功的
             return
         try:
@@ -232,7 +246,7 @@ class FakeDeploy:
         except OSError as e:
             raise ProdError(f"写 live_sha 没成：{type(e).__name__}") from None
         if self.fault == "lost_after_write":
-            self.lost = True
+            self.lose_link()
         if self.fault == "readback_fail":
             self.drop_next_read = True
 
@@ -245,7 +259,7 @@ class FakeDeploy:
         except OSError as e:
             raise ProdError(f"写不进部署记录：{type(e).__name__}") from None
         if self.fault == "lost_after_record":
-            self.lost = True
+            self.lose_link()
         return record
 
     # ---------------------------------------------------------------- git

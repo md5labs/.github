@@ -21,6 +21,7 @@
   DEPLOY_CONTRACT_PROD        假生产目录。live_sha 文件是线上版本，lock 文件存在就是锁被占着，record 文件是最近一条部署记录。
   DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓；默认分支名每次随机，看 origin/HEAD，不叫 main）。
   DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、switch_dropped、lost_after_*、hold_*（见文档）。
+                              写路径的注入打下去那一刻，假传输在假生产里建 <断点>.waiting、等 <断点>.resume（断点见文档）。
   DEPLOY_CONTRACT_DEADLINE_S  每次调用的期限（秒），到点还没结束就被杀并判红。
 
 测试在 tests/test_deploy_contract.py，合规和不合规的假实现在 tests/deploy_contract_fakes/。
@@ -53,7 +54,9 @@ EXPECT_LIVE_OPS = ("plan", "deploy")
 WRITE_OPS = ("deploy", "verify", "has_migrations")
 SANDBOX_GROUPS = GROUPS + WRITE_OPS  # 写路径的三组只在隔离容器里跑
 HOLD_POINTS = ("hold_before_lock", "hold_after_lock")
-HOLD_FILES = frozenset(f"{point}.{state}" for point in HOLD_POINTS for state in ("waiting", "resume"))
+# 写路径的注入真正打下去的那一刻，假传输停在这些断点上（建 <断点>.waiting，等 <断点>.resume），契约测试核对那一刻的假生产
+BREAK_POINTS = ("write_fail", "switch_dropped", "readback_dropped", "lost_after_write", "lost_after_record")
+HOLD_FILES = frozenset(f"{point}.{state}" for point in HOLD_POINTS + BREAK_POINTS for state in ("waiting", "resume"))
 SANDBOX_HOME = "/home/contract"
 SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SANDBOX_DOCKERFILE = Path(__file__).with_name("deploy_contract_sandbox.Dockerfile")
@@ -1045,7 +1048,8 @@ class Checker:
     def _deploy_truth(self, call: Call) -> None:
         """deploy 报出来的值要么是 null（不知道），要么就是真的（规则 deploy-effect）。每次 deploy、每个场景都按这一条查，
         不按故障分别规定该报什么：target_sha 是参数里的目标；live_sha、record 是 null，或者等于命令结束时容器外
-        假生产里的实际值；报成功时，假生产的线上版本就是目标。确实写成了、却报 null，算保守，不算违规。
+        假生产里的实际值；报成功时，假生产的线上版本就是目标。确实写成了、却报 null，只在结果未知（退出 30）时算保守、
+        不算违规；有结论（退出 0、20）时 live_sha、record 必须有，这一条由 op_problems 每次调用都核。
         （只看调用结束那一刻：交错场景里同一时刻只有一次调用在动假生产。）"""
         obj, s, rule = call.obj, call.scenario, "deploy-effect"
         if obj is None or call.prod is None or call.exit_code == EXIT_USAGE:
@@ -1499,11 +1503,12 @@ class Checker:
         放锁没确认时锁留在生产上、lock_release 为 null。每一种都要给出合规的最后一行 JSON。"""
         fx = self.fx
         rule = "deploy-failure"
-        call = self._call("deploy：切版本那一步失败", ["deploy", fx.D], fault="write_fail")
-        if self._exit(call, EXIT_FAILED, rule, "已经开始动生产后失败"):
-            self._field(call, rule, True, "touched")
-            self._field(call, rule, "failed", "record", "result")
-        self._effect(call, rule, live=None, result="failed")
+        call = self._faulted("deploy：切版本那一步失败", "write_fail", ((fx.L, False),))
+        if call is not None:
+            if self._exit(call, EXIT_FAILED, rule, "已经开始动生产后失败"):
+                self._field(call, rule, True, "touched")
+                self._field(call, rule, "failed", "record", "result")
+            self._effect(call, rule, live=fx.L, result="failed")
         # 真的写不进去（不是注入）：假生产里 record 是个目录，记录怎么写都会出错
         prod = self._new_prod(fx.L, None, None)
         (prod / "record").mkdir()
@@ -1525,21 +1530,24 @@ class Checker:
         if call.changed or (call.obj is not None and call.obj["touched"] is True):
             self._fail("lock", call.scenario, "锁没加上就该停在加锁这一步，却接着动了生产"
                                               f"（假生产{'被改了' if call.changed else '没变'}，touched 为 {_js(call.get('touched'))}）")
-        # 抓「猜」：切换的写被吞掉了（这边看来是成功的），回读也没回。猜成目标就和假生产对不上；放在 readback_fail 前面
-        call = self._call("deploy：切版本没落到生产上，回读也没回", ["deploy", fx.D], fault="switch_dropped")
-        if self._live_file(call.prod) == fx.D:
-            self._fail(rule, call.scenario, "假传输没实现 switch_dropped：切版本那次写要被吞掉（不落到假生产上、照常回成功），"
-                                            "切完后回读那一次也不回")
-        elif self._exit(call, EXIT_UNKNOWN, rule, "回读没成，切没切过去确认不了"):
-            self._field(call, rule, True, "touched")
-            self._effect(call, rule, live=None, result="unknown")
-        call = self._call("deploy：切完版本后回读那一次失败", ["deploy", fx.D], fault="readback_fail")
-        if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
-            self._field(call, rule, True, "touched")
-        self._effect(call, rule, live=fx.D, result="unknown")
-        lost = (("lost_after_write", "切完版本后和生产断了联系"), ("lost_after_record", "写完记录后和生产断了联系（放锁失联）"))
-        for fault, label in lost:
-            call = self._call(f"deploy：{label}", ["deploy", fx.D], fault=fault)
+        # 抓「猜」：切换的写被吞掉了（这边看来是成功的），回读也没回。猜成目标就和假生产对不上；放在 readback_fail 前面。
+        # 切换没落地，生产上的线上版本从头到尾都是 L
+        call = self._faulted("deploy：切版本没落到生产上，回读也没回", "switch_dropped", ((fx.L, False), (fx.L, False)))
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "回读没成，切没切过去确认不了"):
+                self._field(call, rule, True, "touched")
+            self._effect(call, rule, live=fx.L, result="unknown")
+        call = self._faulted("deploy：切完版本后回读那一次失败", "readback_fail", ((fx.D, False),))
+        if call is not None:
+            if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
+                self._field(call, rule, True, "touched")
+            self._effect(call, rule, live=fx.D, result="unknown")
+        lost = (("lost_after_write", "切完版本后和生产断了联系", False),
+                ("lost_after_record", "写完记录后和生产断了联系（放锁失联）", True))
+        for fault, label, recorded in lost:
+            call = self._faulted(f"deploy：{label}", fault, ((fx.D, recorded),))
+            if call is None:
+                continue
             if self._exit(call, EXIT_UNKNOWN, rule, "动过生产后什么都确认不了") and call.obj is not None:
                 if call.obj["touched"] is False:
                     self._fail(rule, call.scenario, "线上已经换成目标版本，touched 不能是 false")
@@ -1550,16 +1558,49 @@ class Checker:
                 self._fail("lock", call.scenario, "放锁时和生产断了联系，假生产里自己加的锁应当还在（交给人处理），却没有："
                                                   "部署过程中没有真的占着锁")
 
-    def _held(self, call: Call) -> bool:
-        """等那次调用停到停顿点（它会在假生产里建 <停顿点>.waiting）。它先结束了、或到期限都算没停住。"""
+    def _held(self, call: Call, point: str | None = None) -> bool:
+        """等那次调用停到停顿点（它会在假生产里建 <停顿点>.waiting，默认停顿点就是注入名）。它先结束了、到期限、
+        或者先停在了别的还没放行的断点上，都算没停住。"""
+        point = point or call.fault
+        others = [p for p in BREAK_POINTS if p != point]
         end = call._started + self.deadline
         while time.monotonic() < end:
-            if (call.prod / f"{call.fault}.waiting").exists():
+            if (call.prod / f"{point}.waiting").exists():
                 return True
             if call._proc is None or call._proc.poll() is not None:
                 return False
+            if [p for p in others if (call.prod / f"{p}.waiting").exists() and not (call.prod / f"{p}.resume").exists()]:
+                return False
             time.sleep(0.05)
         return False
+
+    def _faulted(self, scenario: str, fault: str, states: tuple) -> Call | None:
+        """起一次带写路径注入的 deploy（新的假生产，线上是 L，没有记录），先证明注入真的打在了约定的位置（规则 fault-hit）：
+        按顺序等它停在这个注入的每个断点上，核对停住那一刻假生产的样子（states 里每个断点一项：线上版本、这次的记录写了没有；
+        锁是被测实现自己的事，归 lock 那条规则管，这里不核），对上了才放行。没停到、或者停住时假生产不是那个样子，就是故障没触发：判红，返回 None，
+        这个场景的输出不再往下判（每次调用都核的那几条照常核）。"""
+        points = {"switch_dropped": ("switch_dropped", "readback_dropped"), "readback_fail": ("readback_dropped",)}
+        call = self._start(scenario, ["deploy", self.fx.D], fault=fault)
+        for point, (live, recorded) in zip(points.get(fault, (fault,)), states):
+            problem = ""
+            if not self._held(call, point):
+                problem = f"没有停在断点 {point} 上（假传输要在注入真正打下去的那一刻建 {point}.waiting、等 {point}.resume）"
+            else:
+                got, record = self._live_file(call.prod), self._record_file(call.prod)
+                if got != live:
+                    problem = f"停在断点 {point} 时，假生产里的线上版本应是 {live}，实际 {got or '读不出'}"
+                elif recorded and not (isinstance(record, dict) and record["sha"] == self.fx.D):
+                    problem = f"停在断点 {point} 时，这次的部署记录应已写成，实际{'没有' if record is ABSENT else '认不出'}"
+                elif not recorded and record is not ABSENT:
+                    problem = f"停在断点 {point} 时，还不该有部署记录，实际已经有了"
+            if problem:
+                self._fail("fault-hit", scenario, "故障没触发：" + problem)
+                for p in BREAK_POINTS:
+                    (call.prod / f"{p}.resume").touch()
+                self._finish(call)
+                return None
+            (call.prod / f"{point}.resume").touch()
+        return self._finish(call)
 
     def _interleaved(self, first_label: str, first_target: str, second_label: str, second_target: str,
                      expect_live: str | None = None) -> None:
@@ -1648,18 +1689,22 @@ class Checker:
         if self._exit(call, EXIT_OK, rule, "线上版本和要核的一致"):
             self._field(call, rule, "immediate", "phase")
             self._field(call, rule, fx.L, "live_sha")
+            self._field(call, rule, fx.L, "target_sha")
             self._check(call, rule, "live_sha", True)
         call = self._call("verify：线上不是要核的版本", ["verify", "immediate", fx.D])
         if self._exit(call, EXIT_REFUSED, rule, "线上版本和要核的不一致（不通过不能退出 0）"):
             self._field(call, rule, fx.L, "live_sha")
+            self._field(call, rule, fx.D, "target_sha")
             self._check(call, rule, "live_sha", False)
         for fault, label in (("read_fail", "碰生产就失败"), ("timeout", "碰生产就挂住")):
             call = self._call(f"verify：注入 {fault}（{label}）", ["verify", "immediate", fx.L], fault=fault)
             if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "读不到线上版本，结果未知"):
                 self._field(call, "unknown-on-fault", None, "live_sha")
+                self._field(call, rule, fx.L, "target_sha")
         call = self._call("verify：live_sha 写着 unknown", ["verify", "immediate", fx.L], live=b"unknown\n")
         if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本认不出，结果未知"):
             self._field(call, "unknown-on-fault", None, "live_sha")
+            self._field(call, rule, fx.L, "target_sha")
         for label, args in (("verify 不认识的阶段", ["verify", "no-such-phase", fx.L]),
                             ("verify 不带 sha", ["verify", "immediate"]),
                             ("verify 给的是短 sha", ["verify", "immediate", fx.L[:7]])):
