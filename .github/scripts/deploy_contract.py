@@ -629,8 +629,9 @@ class Sandbox:
     每次运行先在同样配置的容器里跑一遍探测（probe），证明上面几条都成立，证明不了就一条被测命令都不发。"""
 
     def __init__(self, image: str, source_root: Path, *, docker: str = "docker", network: str = "none",
-                 extra_mounts: tuple = ()) -> None:
+                 extra_mounts: tuple = (), label: str = "") -> None:
         self.image = image
+        self.label = label  # 给每个容器打的标签（key=value）：工作流结束时按它清掉没删干净的容器
         self.source_root = Path(source_root).resolve()
         self.docker = docker
         self.network = network  # 只有本仓自测的对照组会改成 bridge，证明探测真能发现网络
@@ -693,6 +694,8 @@ class Sandbox:
         for src, dst in self.extra_mounts:
             out += ["--mount", f"type=bind,src={src},dst={dst},readonly"]
         out += ["--workdir", str(cwd)]
+        if self.label:
+            out += ["--label", self.label]
         for key, value in env.items():
             out += ["--env", f"{key}={value}"]
         return out + ["--entrypoint", "", self.image, *command]
@@ -1875,7 +1878,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             raise SetupError(f"测试组只能是 {' '.join(allowed)}，给的是：{args.groups!r}")
         if not args.op_timeout > 0:
             raise SetupError("--op-timeout 要是正数（秒）")
-        sandbox = Sandbox(args.sandbox_image, Sandbox.source_root_of(cwd)) if sandboxed else None
+        sandbox = Sandbox(args.sandbox_image, Sandbox.source_root_of(cwd), label=args.sandbox_label) if sandboxed else None
         checker = Checker(command, cwd, deadline=args.op_timeout, migration_path=args.migration_path, groups=groups,
                           sandbox=sandbox)
         checker.run()
@@ -1920,6 +1923,8 @@ def main(argv: list | None = None) -> int:
     run.add_argument("--sandbox-image", default="",
                      help=f"隔离容器的镜像（用 .github/scripts/{SANDBOX_DOCKERFILE.name} 建）。给了就每次调用都在断网、"
                           "没有凭据的容器里跑，写路径的组也能跑")
+    run.add_argument("--sandbox-label", default="",
+                     help="给这次起的每个容器打的标签（key=value），调用方结束时按它清掉没删干净的容器")
     run.add_argument("--migration-path", default=DEFAULT_MIGRATION_PATH,
                      help="夹具仓里那个「带迁移的提交」新增的文件路径，要落在被测仓判迁移的规则里")
     run.add_argument("--op-timeout", type=float, default=DEFAULT_DEADLINE, help="每次调用的期限（秒）")
