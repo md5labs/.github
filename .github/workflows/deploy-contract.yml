@@ -17,7 +17,9 @@
 #   - 跑任何被测命令之前，先在同样配置的容器里探测：只有 lo、连外网（TCP、ping、DNS）都因为没有网络而失败、
 #     读不到 ~/.ssh 和 docker socket、没有多余的环境变量和 capability。探测不过，一条被测命令都不发；
 #   - 再握手（status），握手不过后面的命令一条都不发；某一次 deploy 出错，后面的 deploy 一条都不发；
-#   - 另外仍固定跑在 GitHub 托管机上（用完即弃、没有生产凭据），本工作流不读任何 secret。
+#   - 默认跑在 GitHub 托管机上；调用方可以用 runs-on 指到自托管 CI 机（要 x64 Linux、能用 docker、没有生产凭据，
+#     组织规则不在 CI 机上放生产密钥）。自托管机会复用：镜像按 Dockerfile 内容打标签，这个 job 起的容器都带同一个标签，
+#     结束时（失败、取消也一样）按标签删掉没删干净的；上次留下的检出先清掉。本工作流不读任何 secret。
 # 被测命令怎么接假生产（DEPLOY_CONTRACT_PROD / DEPLOY_CONTRACT_REPO / DEPLOY_CONTRACT_FAULT / DEPLOY_CONTRACT_DEADLINE_S）
 # 见 docs/deploy-v1.md「契约测试」一节。被测命令可以是仓里一层只管接线的薄包装，后代检查、迁移检查、锁、JSON 和退出码
 # 必须出自真正的部署脚本。
@@ -30,6 +32,9 @@
 #   with.working-directory: 跑被测命令的目录（相对仓根，默认仓根）
 #   with.groups: 还没对齐完的仓先只测已对齐的组（如 "status"），七组都对齐后去掉这一项
 #   with.migration-path: 夹具仓里「带迁移的提交」新增的文件路径，要落在该仓判迁移的规则里
+#   with.runs-on: runner 标签（JSON 字符串），默认 GitHub 托管机。在调用方工作流里读调用方仓库的变量再传进来：
+#     ${{ vars.DEPLOY_CONTRACT_RUNS_ON || '"ubuntu-latest"' }}；本工作流不读 vars，只认这个输入。
+#     托管机用不了时把变量设成能跑 docker 的 x64 自托管标签数组，如 ["self-hosted", "linux", "x64"]
 # 检查名是「<调用方 job id> / contract」。和 gate 一样，它跑的是 PR 里的代码，结论只说明这份脚本守不守契约。
 # 测哪个提交（LES-207）：pull_request 下测 GitHub 生成的合并提交（PR head 合进 base），不是 PR head：PR 落后 base 时，
 # 测 head 会漏掉 base 上已有的改动，误红或误绿；push、workflow_dispatch 下测的是这次事件的提交，和以前一样。
@@ -58,6 +63,10 @@ on:
         description: 被测命令每次调用的期限（秒），到点没结束就杀掉并判红
         type: number
         default: 60
+      runs-on:
+        description: runner 标签，JSON（如 '["self-hosted","linux","x64"]' 或 '"ubuntu-latest"'）；要 x64 Linux、能用 docker
+        type: string
+        default: '"ubuntu-latest"'
 
 permissions:
   contents: read
@@ -69,12 +78,17 @@ defaults:
 jobs:
   contract:
     name: contract
-    # 固定用 GitHub 托管机：契约测试要执行被测仓的部署脚本，不能放到可能有生产凭据的自托管 runner 上
-    runs-on: ubuntu-latest
+    # 默认 GitHub 托管机；自托管只能指没有生产凭据的 CI 机（被测仓的部署脚本在这里执行，虽然是在断网的容器里）
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
+      # 自托管机复用工作区：上次中途退出时留下的稀疏检出先删掉
+      - name: 清掉上次留下的检出
+        run: |
+          rm -rf .deploy-contract-tool
+
       # 检出到单独的子目录、不留令牌：被测命令是仓里的代码，不给它任何凭据。
       # github.sha：pull_request 下是合并提交（refs/pull/<n>/merge），push、workflow_dispatch 下是这次事件的提交
       - name: 检出被测仓
@@ -128,13 +142,17 @@ jobs:
           [ -f "$RUNNER_TEMP/deploy-contract-tool/deploy_contract.py" ] || { echo "::error::$TOOL_SHA 里没有 .github/scripts/deploy_contract.py"; exit 1; }
           echo "DEPLOY_CONTRACT_TOOL=$RUNNER_TEMP/deploy-contract-tool/deploy_contract.py" >> "$GITHUB_ENV"
 
-      # 镜像只装 bash、git、python3，基础镜像钉 digest；建镜像时不碰被测仓的任何文件（构建上下文是空的）
+      # 镜像只装 bash、git、python3，基础镜像钉 digest；建镜像时不碰被测仓的任何文件（构建上下文是空的）。
+      # 标签按 Dockerfile 内容取：自托管机上几个 job 同时跑、用的 Dockerfile 版本不同，也不会互相覆盖。
+      # 这个 job 起的容器都带同一个随机标签，最后一步按它清理
       - name: 建隔离容器的镜像
         run: |
           set -euo pipefail
-          image=deploy-contract-sandbox:job
-          docker build -q -t "$image" - < "$RUNNER_TEMP/deploy-contract-tool/deploy_contract_sandbox.Dockerfile"
+          dockerfile="$RUNNER_TEMP/deploy-contract-tool/deploy_contract_sandbox.Dockerfile"
+          image="deploy-contract-sandbox:$(sha256sum "$dockerfile" | cut -c1-12)"
+          docker build -q -t "$image" - < "$dockerfile"
           echo "DEPLOY_CONTRACT_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "DEPLOY_CONTRACT_LABEL=deploy-contract.job=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >> "$GITHUB_ENV"
 
       - name: 跑 deploy/v1 契约测试
         working-directory: contract-src
@@ -146,4 +164,14 @@ jobs:
           OP_TIMEOUT: ${{ inputs.op-timeout }}
         run: |
           python3 -I "$DEPLOY_CONTRACT_TOOL" run --command "$COMMAND" --cwd "$WORKDIR" --groups "$GROUPS_TO_RUN" \
-            --migration-path "$MIGRATION_PATH" --op-timeout "$OP_TIMEOUT" --sandbox-image "$DEPLOY_CONTRACT_IMAGE" --summary
+            --migration-path "$MIGRATION_PATH" --op-timeout "$OP_TIMEOUT" --sandbox-image "$DEPLOY_CONTRACT_IMAGE" \
+            --sandbox-label "$DEPLOY_CONTRACT_LABEL" --summary
+
+      # 正常跑完容器都已经 --rm 掉了；被取消、超时时可能留下还在跑的容器。只删带这个 job 标签的，别的 job 的不碰
+      - name: 删掉这个 job 留下的容器
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          [ -n "${DEPLOY_CONTRACT_LABEL:-}" ] || exit 0
+          mapfile -t ids < <(docker ps -aq --filter "label=$DEPLOY_CONTRACT_LABEL")
+          [ "${#ids[@]}" -eq 0 ] || docker rm -f "${ids[@]}" > /dev/null

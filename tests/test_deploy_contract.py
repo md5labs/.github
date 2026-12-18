@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1659,6 +1660,36 @@ def step(text: str, name: str) -> tuple:
     return env, "\n".join(script) + "\n"
 
 
+class SandboxLabelTest(unittest.TestCase):
+    """--sandbox-label：这次运行起的每个容器都带上同一个标签，工作流结束时按标签清掉没删干净的容器。"""
+
+    def argv(self, **kwargs) -> list:
+        sandbox = dc.Sandbox("deploy-contract-sandbox:test", ROOT, **kwargs)
+        sandbox.user, sandbox.gid = "1000:1000", 1000
+        return sandbox.argv("deploy-contract-x", [], ROOT, {}, ["true"])
+
+    def test_every_container_carries_the_label(self):
+        argv = self.argv(label="deploy-contract.job=ab")
+        self.assertEqual(argv[argv.index("--label") + 1], "deploy-contract.job=ab")
+        self.assertLess(argv.index("--label"), argv.index("deploy-contract-sandbox:test"))
+        self.assertNotIn("--label", self.argv())
+
+    def test_cli_passes_the_label_to_the_sandbox(self):
+        seen = []
+        real = dc.Sandbox.__init__
+
+        def spy(sandbox, *args, **kwargs):
+            seen.append(kwargs.get("label", ""))
+            real(sandbox, *args, **kwargs)
+
+        with mock.patch.object(dc.Sandbox, "__init__", spy), mock.patch.object(dc.Checker, "run", return_value=[]), \
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+            for extra, want in ((["--sandbox-label", "deploy-contract.job=ab"], "deploy-contract.job=ab"), ([], "")):
+                code = dc.main(["run", "--command", "compliant.py", "--cwd", str(FAKES), "--sandbox-image", "img",
+                                *extra])
+                self.assertEqual((code, seen.pop()), (0, want))
+
+
 class WiringTest(unittest.TestCase):
     """可复用工作流和 self-check 的接线：把工作流里那段脚本真的跑一遍，看每个输入是不是都传到了契约测试。"""
 
@@ -1702,9 +1733,6 @@ class WiringTest(unittest.TestCase):
     def test_reusable_workflow_is_locked_down(self):
         text = workflow("deploy-contract.yml")
         self.assertIn("workflow_call:", text)
-        self.assertRegex(text, r"(?m)^    runs-on: ubuntu-latest$", "固定用 GitHub 托管机")
-        self.assertNotIn("inputs.runs-on", text)
-        self.assertNotIn("self-hosted", text)
         self.assertRegex(text, r"(?m)^permissions:\n  contents: read$")
         self.assertNotRegex(text, r"(?m)^\s+[a-z-]+: write\b")
         self.assertNotIn("secrets", text)
@@ -1715,6 +1743,80 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(text.count("persist-credentials: false"), text.count("actions/checkout@"))
         _, script = step(text, self.STEP)
         self.assertNotIn("${{", script, "输入只经环境变量进脚本")
+
+    def test_runs_on_is_an_input_that_defaults_to_the_hosted_runner(self):
+        # LES-272：托管机停用时私有仓要能指到自托管；不传时和以前一样跑 GitHub 托管机，按 sha 钉住的旧调用方不受影响
+        text = workflow("deploy-contract.yml")
+        found = re.search(r"(?m)^      runs-on:\n((?:        .*\n)+)", text)
+        self.assertIsNotNone(found, "要有 runs-on 输入")
+        spec = found.group(1)
+        self.assertIn("type: string", spec)
+        self.assertIn("""default: '"ubuntu-latest"'""", spec)
+        self.assertNotIn("required: true", spec)
+        self.assertRegex(text, r"(?m)^    runs-on: \$\{\{ fromJSON\(inputs\.runs-on\) \}\}$")
+
+    def fake_docker(self, tmp: Path, ps_output: str = "") -> tuple:
+        """一个只记参数的假 docker。返回 (bin 目录, 日志路径)。"""
+        bin_dir, log = tmp / "bin", tmp / "docker.log"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(
+            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\n"
+            f"if [ \"$1\" = ps ]; then printf '%s' {shlex.quote(ps_output)}; fi\n", encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        return bin_dir, log
+
+    def run_script(self, name: str, tmp: Path, bin_dir: Path, log: Path, **env: str) -> subprocess.CompletedProcess:
+        _, script = step(workflow("deploy-contract.yml"), name)
+        github_env = tmp / "github_env"
+        github_env.touch()
+        full = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "DOCKER_LOG": str(log),
+                "GITHUB_ENV": str(github_env), "RUNNER_TEMP": str(tmp), **env}
+        return subprocess.run(["bash", "-c", script], cwd=tmp, env=full, capture_output=True, text=True, check=False)
+
+    def test_sandbox_image_tag_is_the_dockerfile_content_hash(self):
+        # 自托管机上几个 job 可能同时跑、用不同版本的 Dockerfile：固定的标签会互相覆盖，按内容打标签就不会
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "deploy-contract-tool").mkdir()
+            dockerfile = tmp / "deploy-contract-tool" / "deploy_contract_sandbox.Dockerfile"
+            dockerfile.write_bytes(dc.SANDBOX_DOCKERFILE.read_bytes())
+            bin_dir, log = self.fake_docker(tmp)
+            p = self.run_script("建隔离容器的镜像", tmp, bin_dir, log)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            tag = "deploy-contract-sandbox:" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:12]
+            self.assertEqual(log.read_text().split(), ["build", "-q", "-t", tag, "-"])
+            env_lines = (tmp / "github_env").read_text().splitlines()
+            self.assertIn(f"DEPLOY_CONTRACT_IMAGE={tag}", env_lines)
+            labels = [l for l in env_lines if l.startswith("DEPLOY_CONTRACT_LABEL=")]
+            self.assertEqual(len(labels), 1)
+            self.assertRegex(labels[0], r"^DEPLOY_CONTRACT_LABEL=deploy-contract\.job=[0-9a-f]{16}$")
+
+    def test_leftover_containers_of_this_job_are_removed_even_on_failure(self):
+        # 自托管机复用：被取消、超时的那次留下的容器按这个 job 的标签删掉，别的 job 的容器不碰
+        text = workflow("deploy-contract.yml")
+        cleanup = re.search(r"- name: 删掉这个 job 留下的容器\n\s+if: \$\{\{ always\(\) \}\}\n", text)
+        self.assertIsNotNone(cleanup, "清理容器的步骤要 if: always()")
+        _, run = step(text, self.STEP)
+        self.assertIn('--sandbox-label "$DEPLOY_CONTRACT_LABEL"', run)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            bin_dir, log = self.fake_docker(tmp, ps_output="c1\nc2\n")
+            p = self.run_script("删掉这个 job 留下的容器", tmp, bin_dir, log, DEPLOY_CONTRACT_LABEL="deploy-contract.job=ab")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(log.read_text().splitlines(),
+                             ["ps -aq --filter label=deploy-contract.job=ab", "rm -f c1 c2"])
+            log.unlink()
+            p = self.run_script("删掉这个 job 留下的容器", tmp, bin_dir, log, DEPLOY_CONTRACT_LABEL="")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(log.exists(), "没有标签（镜像都没建成）就什么都不删")
+
+    def test_stale_tool_checkout_is_removed_before_checking_out(self):
+        # 自托管机复用工作区：上次中途退出留下的稀疏检出先删掉，再检出
+        text = workflow("deploy-contract.yml")
+        names = re.findall(r"- name: (.+)", text)
+        self.assertLess(names.index("清掉上次留下的检出"), names.index("取契约测试脚本（本工作流同一提交的 .github/scripts）"))
+        _, script = step(text, "清掉上次留下的检出")
+        self.assertIn("rm -rf .deploy-contract-tool", script)
 
     def test_pull_request_tests_the_merge_commit(self):
         # LES-207：pull_request 下检出 GitHub 生成的合并提交（github.sha），不是 PR head；push、workflow_dispatch 不变
