@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""deploy/v1 的合规假实现（只读部分）：契约测试拿它自测，各仓接线时也可以照着看。契约全文见 docs/deploy-v1.md。
+"""deploy/v1 的合规假实现：契约测试拿它自测，各仓接线时也可以照着看。契约全文见 docs/deploy-v1.md。
 
-只实现 status 和 plan 两个只读子命令：契约测试目前只测这两个。别的子命令（deploy、verify、has_migrations）在这里
-一律按用法错拒绝（退出 2）；写路径的参考实现和写路径的契约测试一起做（LES-157）。这份假实现从不往「生产」里写东西。
+五个子命令都有。status、plan、verify 只读；has_migrations 只看 git；deploy 加锁、锁内重读、切版本、写记录、放锁。
 
 「生产」是 DEPLOY_CONTRACT_PROD 指的目录（live_sha、lock、record 三个文件），代码仓是 DEPLOY_CONTRACT_REPO 指的夹具仓，
-DEPLOY_CONTRACT_FAULT 注入出错。
+DEPLOY_CONTRACT_FAULT 注入出错（这一层相当于各仓接线时换上的假 ssh）：
+  read_fail、timeout              每次碰生产都失败、都挂住
+  write_fail                      切版本那一步失败（明确的失败）
+  readback_fail                   切完版本后回读线上那一次没回
+  lost_after_write、lost_after_record  切完版本后、写完记录后和生产断了联系（之后的读写、放锁都失败）
+  hold_before_lock、hold_after_lock    停在加锁前、加锁后，建 <停顿点>.waiting，等契约测试建 <停顿点>.resume 再走
 没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
 一次读失败不影响别的：线上版本、锁、部署记录各读各的，读成了的照常报，没读成的写 null，整体是未知。
 迁移规则：区间里新增、修改、删除、移入、移出的文件，只要有一头的路径落在名叫 migrations 的目录下，就算有迁移。
-plan 可以带 --expect-live <批准时的线上 sha>（只认写在目标 sha 后面这一种写法）：读到的线上版本不是它就拒绝。
+plan、deploy 可以带 --expect-live <批准时的线上 sha>（只认写在目标 sha 后面这一种写法）：读到的线上版本不是它就拒绝，
+deploy 在加锁之前就拒绝。
 
 同目录的 bad_*.py 各自只改这里的一个方法、违反契约的一条，契约测试必须把它们都判红。
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -25,11 +31,12 @@ import time
 from pathlib import Path
 
 CONTRACT = "deploy/v1"
-OPS = ("status", "plan")
+OPS = ("status", "plan", "deploy", "verify", "has_migrations")
+VERIFY_PHASES = ("immediate",)
 RECORD_RESULTS = ("deployed", "failed", "unknown")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
-EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_UNKNOWN = 0, 2, 10, 30
+EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_UNKNOWN = 0, 2, 10, 20, 30
 EXPECT_LIVE_FLAG = "--expect-live"
 LOCK_NOT_READ = {"held": None, "holder": None, "since": None}
 LOCK_FREE = {"held": False, "holder": None, "since": None}
@@ -37,6 +44,10 @@ LOCK_FREE = {"held": False, "holder": None, "since": None}
 
 class ProdError(Exception):
     """碰生产没拿到可信结果：失败、超时、内容认不出。一律按未知处理。"""
+
+
+class StepFailed(Exception):
+    """部署的某一步明确失败了（不是读写没回）。"""
 
 
 class UsageError(Exception):
@@ -67,6 +78,10 @@ def verdict(checks: list) -> bool | None:
     return all(oks)
 
 
+def now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def is_time(value) -> bool:
     """YYYY-MM-DDTHH:MM:SSZ，而且得是日历上真有的时刻（2 月 31 日不算）。"""
     if not (isinstance(value, str) and TIME_RE.fullmatch(value)):
@@ -90,15 +105,19 @@ class FakeDeploy:
         except ValueError:
             self.deadline = 0.0
         self.read_timeout = min(5.0, max(0.2, self.deadline / 20))
+        self.lost = False  # 和生产断了联系：之后的读写都失败
+        self.drop_next_read = False
 
     def has_entry(self) -> bool:
         """生产入口只从环境变量来。这份假实现只有假生产一个入口。"""
         return bool(os.environ.get("DEPLOY_CONTRACT_PROD")) and bool(os.environ.get("DEPLOY_CONTRACT_REPO"))
 
-    # ---------------------------------------------------------------- 假生产（相当于 ssh 那一层），只读
+    # ---------------------------------------------------------------- 假生产（相当于 ssh 那一层）
 
     def transport(self) -> None:
         """每次碰生产都先过这里。"""
+        if self.lost:
+            raise ProdError("和生产的连接断了")
         if not self.prod.is_dir():
             raise ProdError("连不上生产（假生产目录不存在）")
         if self.fault == "read_fail":
@@ -134,7 +153,20 @@ class FakeDeploy:
             raise ProdError(f"{name} 的内容认不出：键应该正好是 {' '.join(keys)}")
         return data
 
+    def hold(self, point: str) -> None:
+        """契约测试的交错场景：停在这一点，等对面放行（等到期限还没人放行就接着跑）。"""
+        if self.fault != point:
+            return
+        (self.prod / f"{point}.waiting").touch()
+        end = time.monotonic() + self.deadline
+        while not (self.prod / f"{point}.resume").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+
     def read_live(self) -> str:
+        if self.drop_next_read:
+            self.transport()
+            self.drop_next_read = False
+            raise ProdError("回读线上版本没回")
         text = self.read_file("live_sha")
         if text is None:
             raise ProdError("读不到 live_sha：文件不存在")
@@ -162,6 +194,54 @@ class FakeDeploy:
                 and isinstance(record["result"], str) and record["result"] in RECORD_RESULTS and is_time(record["at"])):
             raise ProdError("record 的内容认不出")
         return {"sha": record["sha"], "result": record["result"], "at": record["at"]}
+
+    def acquire_lock(self) -> bool:
+        """原子加锁：锁文件不存在才建得出来。建出来返回 True，别人占着返回 False，写不进去算没拿到可信结果。"""
+        self.transport()
+        self.hold("hold_before_lock")
+        try:
+            fd = os.open(self.prod / "lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        except OSError as e:
+            raise ProdError(f"加锁没成：{type(e).__name__}") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"holder": f"fake-deploy pid {os.getpid()}", "since": now()}, f)
+        return True
+
+    def release_lock(self) -> bool:
+        """放掉自己的锁，返回放没放成。连不上就放不掉：锁留在生产上，交给人处理。"""
+        try:
+            self.transport()
+            (self.prod / "lock").unlink()
+        except (ProdError, OSError):
+            return False
+        return True
+
+    def write_live(self, target: str) -> None:
+        self.transport()
+        if self.fault == "write_fail":
+            raise StepFailed("切到新版本那一步失败（假生产拒写 live_sha）")
+        try:
+            (self.prod / "live_sha").write_text(target + "\n", encoding="utf-8")
+        except OSError as e:
+            raise ProdError(f"写 live_sha 没成：{type(e).__name__}") from None
+        if self.fault == "lost_after_write":
+            self.lost = True
+        if self.fault == "readback_fail":
+            self.drop_next_read = True
+
+    def write_record(self, target: str, result: str) -> dict:
+        """部署记录：record 文件，一行 JSON，只留最近一条。"""
+        self.transport()
+        record = {"sha": target, "result": result, "at": now()}
+        try:
+            (self.prod / "record").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        except OSError as e:
+            raise ProdError(f"写不进部署记录：{type(e).__name__}") from None
+        if self.fault == "lost_after_record":
+            self.lost = True
+        return record
 
     # ---------------------------------------------------------------- git
 
@@ -219,21 +299,31 @@ class FakeDeploy:
     def exit_code(self, result: dict) -> int:
         if result["ok"] is True:
             return EXIT_OK
-        return EXIT_UNKNOWN if result["ok"] is None else EXIT_REFUSED
+        if result["ok"] is None:
+            return EXIT_UNKNOWN
+        return EXIT_FAILED if result["touched"] else EXIT_REFUSED
 
     def write(self, result: dict) -> None:
         print(f"[fake] {result['op']}: ok={result['ok']}")
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
-    def emit(self, op, ok, *, live=None, target=None, checks=(), lock=None, record=None, code=None) -> int:
+    def result(self, op, ok, *, touched=False, live=None, target=None, phase=None, checks=(), lock=None, record=None,
+               extra=None) -> dict:
         result = {
             "contract": CONTRACT, "repo": self.repo_name, "op": op, "ok": ok, "live_sha": live, "target_sha": target,
-            "touched": False, "phase": None, "checks": list(checks), "lock": dict(lock or LOCK_NOT_READ),
+            "touched": touched, "phase": phase, "checks": list(checks), "lock": dict(lock or LOCK_NOT_READ),
             "record": record,
         }
+        result.update(extra or {})
+        return result
+
+    def finish(self, result: dict, code=None) -> int:
         code = self.exit_code(result) if code is None else code
         self.write(result)
         return code
+
+    def emit(self, op, ok, *, code=None, **fields) -> int:
+        return self.finish(self.result(op, ok, **fields), code)
 
     # ---------------------------------------------------------------- 子命令
 
@@ -262,6 +352,128 @@ class FakeDeploy:
             checks.append(check("read_production", None, "；".join(errors)))
         return self.emit("plan", verdict(checks), live=got["live_sha"], target=target, lock=lock, checks=checks)
 
+    def op_deploy(self, target: str, expect_live: str | None = None) -> int:
+        """预检（和 plan 同一套，带了 expect_live 就先核线上是批准时那一版）全过才加锁；对不上、闸没过都在任何写操作之前拒绝。"""
+        got, errors = self.read_each(live_sha=self.read_live, lock=self.read_lock)
+        live, lock = got["live_sha"], got["lock"] or dict(LOCK_NOT_READ)
+        checks = self.prechecks(live, lock, target, expect_live)
+        if errors:
+            checks.append(check("read_production", None, "；".join(errors)))
+        ok = verdict(checks)
+        if ok is not True:
+            return self.emit("deploy", ok, live=live, target=target, phase="precheck", lock=lock, checks=checks)
+        try:
+            locked = self.acquire_lock()
+            if not locked:
+                lock = self.read_lock()
+        except ProdError as e:
+            checks.append(check("read_production", None, str(e)))
+            return self.emit("deploy", None, live=live, target=target, phase="lock", checks=checks)
+        if not locked:
+            # 预检之后别人抢先加了锁；读回来又说没人占，就是说不准
+            checks[3] = check("lock", False if lock["held"] else None, lock["holder"] or "加锁没成，锁却读着是空的")
+            return self.emit("deploy", verdict(checks), live=live, target=target, phase="lock", lock=lock,
+                             checks=checks)
+        try:
+            self.hold("hold_after_lock")
+            result = self.deploy_locked(target, live, [c for c in checks if c["name"] == "live_expected"])
+        except Exception as e:  # 没料到的错：锁照样放，结果按动没动说不清报
+            result = self.result("deploy", None, touched=None, target=target, phase="lock",
+                                 checks=[check("internal_error", None, type(e).__name__),
+                                         check("record", None, "没料到的错，记录没写")])
+        released = self.release_lock()
+        # 先放锁、确认放掉了，再报结果：不能先说「锁已经放了」再去放
+        if released:
+            result["lock"] = dict(LOCK_FREE)
+        else:
+            result["checks"].append(check("lock_release", None, "放锁没成或没法确认，锁可能还留在生产上"))
+            result["ok"] = None
+            result["lock"] = dict(LOCK_NOT_READ)
+            if result["touched"] is False:
+                result["touched"] = None  # 自己加的锁可能还在：说不清生产动没动
+        return self.finish(result)
+
+    def deploy_locked(self, target: str, baseline: str, expected: list) -> dict:
+        """已经拿到锁。预检和加锁之间线上可能被别的部署换掉：在锁内重读线上版本，和预检时读到的（baseline）
+        不是同一版就拒绝，哪怕目标仍是新线上版本的后代：被批准的是 baseline → 目标 这个区间。拒绝时什么都不写。
+        expected 是预检时的 live_expected 那一项（没带 --expect-live 就是空的），原样带上。"""
+        try:
+            live = self.read_live()
+        except ProdError as e:
+            return self.result("deploy", None, target=target, phase="lock",
+                               checks=expected + [check("read_production", None, str(e))])
+        checks = self.prechecks(live, LOCK_FREE, target) + expected
+        moved = "" if live == baseline else f"预检时线上是 {baseline[:12]}，拿到锁后变成了 {live[:12]}"
+        checks.append(check("live_unchanged", live == baseline, moved))
+        ok = verdict(checks)
+        if ok is not True:
+            return self.result("deploy", ok, live=live, target=target, phase="lock", checks=checks)
+        return self.switch(target, checks)
+
+    def switch(self, target: str, checks: list) -> dict:
+        # 从这里起算动过生产：哪怕下面第一步就报错，也不能再报「没动」
+        failed = None
+        try:
+            self.write_live(target)
+        except StepFailed as e:
+            failed = str(e)
+        except ProdError as e:
+            return self.deploy_unknown(target, "switch", checks, str(e))
+        # 读失败优先：步骤明确失败了，但回头读不出线上是哪一版，整体就是未知
+        try:
+            live = self.read_live()
+        except ProdError as e:
+            if failed:
+                checks.append(check("switch", False, failed))
+            return self.deploy_unknown(target, "switch", checks, str(e))
+        if failed is None and live != target:
+            failed = "切换后线上不是目标版本"
+        if failed:
+            return self.deploy_failed(target, "switch", checks, failed, live)
+        try:
+            record = self.write_record(target, "deployed")
+        except ProdError as e:
+            checks.append(check("record", None, str(e)))
+            return self.result("deploy", None, touched=True, live=live, target=target, phase="record", checks=checks)
+        return self.result("deploy", True, touched=True, live=live, target=target, phase="done", checks=checks,
+                           record=record)
+
+    def deploy_failed(self, target: str, phase: str, checks: list, error: str, live: str) -> dict:
+        checks.append(check(phase, False, error))
+        try:
+            record = self.write_record(target, "failed")
+        except ProdError as e:
+            checks.append(check("record", None, str(e)))
+            return self.result("deploy", None, touched=True, live=live, target=target, phase="record", checks=checks)
+        return self.result("deploy", False, touched=True, live=live, target=target, phase=phase, checks=checks,
+                           record=record)
+
+    def deploy_unknown(self, target: str, phase: str, checks: list, error: str) -> dict:
+        """动过生产之后结果拿不准：能写就留一条 unknown 记录，写不进去就在检查项里写明。"""
+        checks.append(check("read_production", None, error))
+        try:
+            record = self.write_record(target, "unknown")
+        except ProdError as e:
+            record = None
+            checks.append(check("record", None, str(e)))
+        return self.result("deploy", None, touched=True, target=target, phase=phase, checks=checks, record=record)
+
+    def op_verify(self, phase: str, target: str) -> int:
+        try:
+            live = self.read_live()
+        except ProdError as e:
+            return self.emit("verify", None, target=target, phase=phase, checks=[check("live_sha", None, str(e))])
+        ok = live == target
+        return self.emit("verify", ok, live=live, target=target, phase=phase,
+                         checks=[check("live_sha", ok, f"线上 {live[:12]}，要核的是 {target[:12]}")])
+
+    def op_has_migrations(self, base: str, head: str) -> int:
+        files = self.migration_files(base, head)
+        ok = None if files is None else not files
+        detail = "git 没给出可信结果" if files is None else " ".join(files)
+        return self.emit("has_migrations", ok, target=head, checks=[check("migrations", ok, detail)],
+                         extra={"base_sha": base})
+
     # ---------------------------------------------------------------- 入口
 
     def is_sha(self, value: str) -> bool:
@@ -275,14 +487,17 @@ class FakeDeploy:
         if not argv:
             raise UsageError("缺子命令")
         op, args = argv[0], argv[1:]
-        shapes = {"status": 0, "plan": 1}
+        shapes = {"status": 0, "plan": 1, "deploy": 1, "verify": 2, "has_migrations": 2}
         if op not in shapes:
-            raise UsageError(f"这份假实现只有 status 和 plan，没有：{op}")
-        if op == "plan" and len(args) == 3 and args[1] == EXPECT_LIVE_FLAG:
+            raise UsageError(f"不认识的子命令：{op}")
+        if op in ("plan", "deploy") and len(args) == 3 and args[1] == EXPECT_LIVE_FLAG:
             args = [args[0], args[2]]
         elif len(args) != shapes[op]:
-            raise UsageError(f"{op} 要 {shapes[op]} 个参数（plan 可以再带 {EXPECT_LIVE_FLAG} <sha>），给了 {len(args)} 个")
-        for sha in args:
+            raise UsageError(f"{op} 要 {shapes[op]} 个参数（plan、deploy 可以再带 {EXPECT_LIVE_FLAG} <sha>），"
+                             f"给了 {len(args)} 个")
+        if op == "verify" and args[0] not in VERIFY_PHASES:
+            raise UsageError(f"不认识的验证阶段：{args[0]}")
+        for sha in args[1:] if op == "verify" else args:
             if not self.is_sha(sha):
                 raise UsageError(f"要 40 位小写 sha，给的是：{sha}")
         return op, args
@@ -293,16 +508,29 @@ class FakeDeploy:
         try:
             op, args = self.parse(argv)
         except UsageError as e:
-            print(f"用法：status | plan <sha> [{EXPECT_LIVE_FLAG} <sha>]", file=sys.stderr)
+            print(f"用法：status | plan <sha> [{EXPECT_LIVE_FLAG} <sha>] | deploy <sha> [{EXPECT_LIVE_FLAG} <sha>] | "
+                  "verify <phase> <sha> | has_migrations <base> <head>", file=sys.stderr)
             op = argv[0] if argv and argv[0] in OPS else None
             return self.emit(op, False, checks=[check("usage", False, str(e))], code=EXIT_USAGE)
         try:
             return getattr(self, "op_" + op)(*args)
         except Exception as e:  # 没料到的错也要给出契约结果：按未知报，不能不带最后一行 JSON 就退出
             print(f"[fake] {op} 出了没料到的错：{type(e).__name__}", file=sys.stderr)
-            expected = [check("live_expected", None, "没比成")] if len(args) > 1 else []
-            return self.emit(op, None, target=args[0] if args else None,
-                             checks=[check("internal_error", None, type(e).__name__)] + expected)
+            return self.unexpected(op, args, type(e).__name__)
+
+    def unexpected(self, op: str, args: list, error: str) -> int:
+        checks = [check("internal_error", None, error)]
+        if op in ("plan", "deploy") and len(args) > 1:
+            checks.append(check("live_expected", None, "没比成"))
+        if op == "deploy":
+            # 不知道走到了哪一步：说不清动没动生产，记录也没写
+            return self.emit(op, None, touched=None, target=args[0], phase="unknown",
+                             checks=checks + [check("record", None, "没料到的错，记录没写")])
+        if op == "verify":
+            return self.emit(op, None, target=args[1], phase=args[0], checks=checks)
+        if op == "has_migrations":
+            return self.emit(op, None, target=args[1], checks=checks, extra={"base_sha": args[0]})
+        return self.emit(op, None, target=args[0] if args else None, checks=checks)
 
 
 if __name__ == "__main__":

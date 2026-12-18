@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -135,8 +137,37 @@ def by_op() -> dict:
     }
 
 
+_IMAGE: list = []
+
+
+def sandbox_image(case: unittest.TestCase) -> str:
+    """隔离容器的镜像：没有就按仓里的 Dockerfile 建一次（按内容打标签，改了 Dockerfile 才重建）。"""
+    if _IMAGE:
+        return _IMAGE[0]
+    image = os.environ.get("DEPLOY_CONTRACT_SANDBOX_IMAGE", "")
+    problem = ""
+    if not image:
+        dockerfile = dc.SANDBOX_DOCKERFILE
+        image = "deploy-contract-sandbox:test-" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:12]
+        if shutil.which("docker") is None:
+            problem = "没有 docker"
+        elif subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=False).returncode != 0:
+            with open(dockerfile, "rb") as f:
+                p = subprocess.run(["docker", "build", "-q", "-t", image, "-"], stdin=f, capture_output=True,
+                                   timeout=1200, check=False)
+            if p.returncode != 0:
+                problem = "建不了隔离容器的镜像：" + p.stderr.decode("utf-8", "replace")[-500:]
+    if problem:
+        if os.environ.get("DEPLOY_CONTRACT_REQUIRE_SANDBOX") == "1":
+            case.fail(problem)
+        case.skipTest(problem)
+    _IMAGE.append(image)
+    return image
+
+
 def bad_fakes() -> list:
-    return sorted(FAKES.glob("bad_*.py"))
+    """只读部分的不合规样本。写了 WRITE_PATH 的是写路径的样本，只在隔离容器里跑（test_deploy_contract_sandbox.py）。"""
+    return sorted(p for p in FAKES.glob("bad_*.py") if "\nWRITE_PATH = True" not in p.read_text(encoding="utf-8"))
 
 
 def rule_of(path: Path) -> str:
@@ -1032,7 +1063,7 @@ class CompliantFakeTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def run_fake(self, *argv: str) -> tuple:
-        """返回 (退出码, 输出对象, 调用方判读)。输出必须过全部三层校验，而且假生产不能被改。"""
+        """返回 (退出码, 输出对象, 调用方判读)。输出必须过全部三层校验；deploy 之外的子命令不能改假生产。"""
         before = dc.snapshot(self.prod)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -1043,7 +1074,8 @@ class CompliantFakeTest(unittest.TestCase):
         expect = dc.expect_live_of(list(argv))
         problems = dc.shape_problems(obj) or dc.consistency_problems(obj, code) or dc.op_problems(obj, code, expect)
         self.assertEqual(problems, [], "合规假实现的输出自己要合规")
-        self.assertEqual(dc.snapshot(self.prod), before, "这份假实现从不往假生产里写")
+        if argv[:1] != ("deploy",):
+            self.assertEqual(dc.snapshot(self.prod), before, "只有 deploy 会往假生产里写")
         return code, obj, dc.judge(code, stdout, expect_live=expect)[0]
 
     def oks(self, obj: dict) -> dict:
@@ -1111,16 +1143,48 @@ class CompliantFakeTest(unittest.TestCase):
                     code, obj, verdict = self.run_fake(*argv)
                     self.assertEqual((code, verdict), (2, "usage"))
 
-    def test_write_subcommands_are_not_implemented_here(self):
-        # 写路径的参考实现和它的契约测试一起做（LES-157）；这里一律按用法错拒绝，什么都不读、不写
-        for argv in (["deploy", self.fx.D], ["verify", "immediate", self.fx.L], ["has_migrations", self.fx.L, self.fx.D],
-                     ["rollback", self.fx.A]):
+    def test_rollback_and_unknown_subcommands_are_usage_errors(self):
+        for argv in (["rollback", self.fx.A], ["frobnicate"], ["deploy"], ["verify", "later", self.fx.L],
+                     ["has_migrations", self.fx.L]):
             with self.subTest(argv=argv):
+                before = dc.snapshot(self.prod)
                 code, obj, verdict = self.run_fake(*argv)
-                self.assertEqual((code, verdict, obj["op"], obj["touched"]), (2, "usage", None, False))
-        self.assertEqual(compliant.OPS, ("status", "plan"))
-        for name in ("op_deploy", "op_verify", "op_has_migrations", "write_live", "acquire_lock", "write_record"):
-            self.assertFalse(hasattr(compliant.FakeDeploy, name), name)
+                self.assertEqual((code, verdict, obj["touched"]), (2, "usage", False))
+                self.assertEqual(dc.snapshot(self.prod), before)
+        self.assertNotIn("rollback", compliant.OPS)
+        self.assertFalse(hasattr(compliant.FakeDeploy, "op_rollback"))
+
+    def test_deploy_writes_live_version_record_and_releases_the_lock(self):
+        code, obj, verdict = self.run_fake("deploy", self.fx.D)
+        self.assertEqual((code, verdict, obj["touched"], obj["live_sha"]), (0, "ok", True, self.fx.D))
+        self.assertEqual((self.prod / "live_sha").read_text().strip(), self.fx.D)
+        record = json.loads((self.prod / "record").read_text())
+        self.assertEqual((record["sha"], record["result"], obj["record"]), (self.fx.D, "deployed", record))
+        self.assertFalse((self.prod / "lock").exists())
+
+    def test_deploy_refuses_before_locking_when_production_is_not_the_approved_version(self):
+        before = dc.snapshot(self.prod)
+        with mock.patch.object(compliant.FakeDeploy, "acquire_lock", side_effect=AssertionError("不该加锁")):
+            code, obj, verdict = self.run_fake("deploy", self.fx.D, "--expect-live", self.fx.A)
+        self.assertEqual((code, verdict, obj["touched"], obj["phase"]), (10, "refused", False, "precheck"))
+        self.assertIs(self.oks(obj)["live_expected"], False)
+        self.assertEqual(dc.snapshot(self.prod), before)
+
+    def test_real_write_errors_still_end_with_a_contract_result(self):
+        # 第三轮审查第 3 项：文件系统真的报错（不是注入）时也要给最后一行 JSON
+        (self.prod / "record").mkdir()
+        code, obj, verdict = self.run_fake("deploy", self.fx.D)
+        self.assertEqual((code, verdict, obj["touched"], obj["record"]), (30, "unknown", True, None))
+        self.assertIs(self.oks(obj)["record"], None)
+        self.assertFalse((self.prod / "lock").exists(), "记录没写成，锁照样放掉")
+        (self.prod / "record").rmdir()
+        (self.prod / "live_sha").write_text(self.fx.L + "\n")
+        self.prod.chmod(0o555)
+        try:
+            code, obj, verdict = self.run_fake("deploy", self.fx.D)
+        finally:
+            self.prod.chmod(0o755)
+        self.assertEqual((code, verdict), (30, "unknown"))
 
     def test_unexpected_errors_still_end_with_a_contract_result(self):
         # 没料到的错（不是读生产失败那一类）也不能光秃秃地崩掉：照样给最后一行 JSON，按未知报
@@ -1392,15 +1456,15 @@ class NoWriteCommandsTest(HostedCase):
     def test_the_only_place_that_starts_a_process_is_guarded(self):
         source = SCRIPT.read_text(encoding="utf-8")
         checker = source[source.index("class Checker:"):source.index("# ---------------------------------------------------------------------------- 命令行")]
-        self.assertEqual(checker.count("subprocess.Popen("), 1, "Checker 里只有 _call 一处起进程")
+        self.assertEqual(checker.count("subprocess.Popen("), 1, "Checker 里只有 _start 一处起进程")
         for other in ("subprocess.run", "subprocess.call", "subprocess.check_", "os.system", "os.exec", "os.spawn",
                       "os.popen"):
             self.assertNotIn(other, checker)
-        self.assertLess(checker.index("args[0] not in RUN_OPS"), checker.index("subprocess.Popen("))
+        # 不在隔离容器里时只放行只读子命令，这一条在起进程之前
+        self.assertLess(checker.index("self.sandbox is None and (not args or args[0] not in RUN_OPS)"),
+                        checker.index("subprocess.Popen("))
         after_checker = source[source.index("# ---------------------------------------------------------------------------- 命令行"):]
         self.assertNotIn("subprocess", after_checker)
-        for name in ("deploy", "verify", "has_migrations", "rollback"):
-            self.assertNotRegex(checker, rf'\[\s*"{name}"', f"场景里不能出现 {name} 调用")
 
     def test_a_command_that_is_not_wired_only_ever_sees_status(self):
         for body in ("exit 0\n", "exit 2\n", "echo '{}'\nexit 30\n"):
@@ -1605,9 +1669,9 @@ class WiringTest(unittest.TestCase):
     def run_step(self, **inputs: str) -> subprocess.CompletedProcess:
         env_map, script = step(workflow("deploy-contract.yml"), self.STEP)
         defaults = {"command": "", "working-directory": ".", "migration-path": dc.DEFAULT_MIGRATION_PATH,
-                    "groups": " ".join(dc.GROUPS), "op-timeout": "20"}
+                    "groups": " ".join(dc.SANDBOX_GROUPS), "op-timeout": "20"}
         values = {**defaults, **inputs}
-        env = {**os.environ, **HOSTED, "DEPLOY_CONTRACT_TOOL": str(SCRIPT)}
+        env = {**os.environ, **HOSTED, "DEPLOY_CONTRACT_TOOL": str(SCRIPT), "DEPLOY_CONTRACT_IMAGE": sandbox_image(self)}
         for key, expr in env_map.items():
             found = re.fullmatch(r"\$\{\{ inputs\.([a-z-]+) \}\}", expr)
             self.assertIsNotNone(found, f"{key} 应该直接取一个输入：{expr}")

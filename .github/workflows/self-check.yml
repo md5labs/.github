@@ -44,7 +44,7 @@ jobs:
   deploy-contract-tests:
     name: deploy-contract-tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -52,5 +52,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: 建隔离容器的镜像
+        run: docker build -q -t deploy-contract-sandbox:self-check - < .github/scripts/deploy_contract_sandbox.Dockerfile
+
+      # 写路径的用例要 docker；这里设了 REQUIRE，没有隔离容器就判失败，不许跳过
       - name: 跑 deploy/v1 契约测试的单元测试
+        env:
+          DEPLOY_CONTRACT_SANDBOX_IMAGE: deploy-contract-sandbox:self-check
+          DEPLOY_CONTRACT_REQUIRE_SANDBOX: "1"
         run: python3 -m unittest discover -s tests -p 'test_deploy_contract*.py'
