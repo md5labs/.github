@@ -29,6 +29,11 @@ dc = base.dc
 ROOT, FAKES, COMPLIANT = base.ROOT, base.FAKES, base.COMPLIANT
 WORKERS = 6  # 在开发机上跑时总并发不超过 6
 sandbox_image = base.sandbox_image
+def ok_variants() -> list:
+    """写法不同、同样合规的变体：七组都要过。"""
+    return sorted(FAKES.glob("ok_*.py"))
+
+
 def write_path_fakes() -> list:
     return sorted(p for p in FAKES.glob("bad_*.py") if "\nWRITE_PATH = True" in p.read_text(encoding="utf-8"))
 
@@ -192,13 +197,13 @@ class SandboxRunTest(unittest.TestCase):
         cls.fx = dc.Fixture(Path(cls.tmp.name) / "fixture")
 
         def check(path: Path) -> dc.Checker:
-            groups = dc.SANDBOX_GROUPS if path == COMPLIANT else dc.WRITE_OPS
+            groups = dc.SANDBOX_GROUPS if path == COMPLIANT or path.name.startswith("ok_") else dc.WRITE_OPS
             checker = dc.Checker(path, ROOT, deadline=20, groups=groups, fixture=cls.fx,
                                  sandbox=dc.Sandbox(cls.image, ROOT))
             checker.run()
             return checker
 
-        paths = [COMPLIANT] + write_path_fakes()
+        paths = [COMPLIANT] + ok_variants() + write_path_fakes()
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             cls.results = dict(zip(paths, pool.map(check, paths)))
 
@@ -310,6 +315,20 @@ def _write_fake_case(path: Path):
         self.assertEqual(strayed, [], f"{path.name} 在没被判红的场景里也偏离了合规实现")
     test.__doc__ = path.name
     return test
+
+
+def _ok_variant_case(path: Path):
+    def test(self):
+        checker = self.results[path]
+        self.assertEqual([str(f) for f in checker.failures], [], f"{path.name} 是合规的变体，不该红")
+        self.assertEqual(checker.stopped, "")
+        self.assertEqual(len(checker.scenarios), len(self.results[COMPLIANT].scenarios), "七组的场景都要跑到")
+    test.__doc__ = path.name
+    return test
+
+
+for _path in ok_variants():
+    setattr(SandboxRunTest, f"test_{_path.stem}_passes_every_group", _ok_variant_case(_path))
 
 
 for _path in write_path_fakes():

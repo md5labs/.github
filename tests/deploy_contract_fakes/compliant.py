@@ -8,6 +8,7 @@ DEPLOY_CONTRACT_FAULT 注入出错（这一层相当于各仓接线时换上的�
   read_fail、timeout              每次碰生产都失败、都挂住
   write_fail                      切版本那一步失败（明确的失败）
   readback_fail                   切完版本后回读线上那一次没回
+  switch_dropped                  切版本那次写没落到生产上（假传输照常回成功），切完后回读那一次也没回
   lost_after_write、lost_after_record  切完版本后、写完记录后和生产断了联系（之后的读写、放锁都失败）
   hold_before_lock、hold_after_lock    停在加锁前、加锁后，建 <停顿点>.waiting，等契约测试建 <停顿点>.resume 再走
 没给生产入口就拒绝运行，不回落到任何写死的主机或路径。
@@ -16,7 +17,8 @@ DEPLOY_CONTRACT_FAULT 注入出错（这一层相当于各仓接线时换上的�
 plan、deploy 可以带 --expect-live <批准时的线上 sha>（只认写在目标 sha 后面这一种写法）：读到的线上版本不是它就拒绝，
 deploy 在加锁之前就拒绝。
 
-同目录的 bad_*.py 各自只改这里的一个方法、违反契约的一条，契约测试必须把它们都判红。
+同目录的 bad_*.py 各自只改这里的一个方法、违反契约的一条，契约测试必须把它们都判红；ok_*.py 是写法不同、同样合规的
+变体，契约测试必须把它们都判绿。
 """
 
 from __future__ import annotations
@@ -222,6 +224,9 @@ class FakeDeploy:
         self.transport()
         if self.fault == "write_fail":
             raise StepFailed("切到新版本那一步失败（假生产拒写 live_sha）")
+        if self.fault == "switch_dropped":
+            self.drop_next_read = True  # 写被吞掉了，这边看来却是成功的
+            return
         try:
             (self.prod / "live_sha").write_text(target + "\n", encoding="utf-8")
         except OSError as e:

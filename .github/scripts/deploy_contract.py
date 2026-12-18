@@ -20,7 +20,7 @@
 被测命令通过环境变量拿到假生产和夹具仓（接口见 docs/deploy-v1.md「契约测试」一节）：
   DEPLOY_CONTRACT_PROD        假生产目录。live_sha 文件是线上版本，lock 文件存在就是锁被占着，record 文件是最近一条部署记录。
   DEPLOY_CONTRACT_REPO        夹具 git 仓（origin 是本地 bare 仓；默认分支名每次随机，看 origin/HEAD，不叫 main）。
-  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、lost_after_*、hold_*（见文档）。
+  DEPLOY_CONTRACT_FAULT       出错注入：read_fail、timeout、write_fail、readback_fail、switch_dropped、lost_after_*、hold_*（见文档）。
   DEPLOY_CONTRACT_DEADLINE_S  每次调用的期限（秒），到点还没结束就被杀并判红。
 
 测试在 tests/test_deploy_contract.py，合规和不合规的假实现在 tests/deploy_contract_fakes/。
@@ -1043,8 +1043,9 @@ class Checker:
             self._fail("untouched", s, "deploy 输出说 touched=false，但假生产被改了")
 
     def _deploy_truth(self, call: Call) -> None:
-        """每次 deploy 都把输出对回调用参数和容器外假生产的实际状态，不信被测命令自己说的：target_sha 是参数里的目标；
-        输出里有部署记录时，它就是假生产里现在那一条；报成功时，假生产的线上版本就是目标，输出的 live_sha 也是它。
+        """deploy 报出来的值要么是 null（不知道），要么就是真的（规则 deploy-effect）。每次 deploy、每个场景都按这一条查，
+        不按故障分别规定该报什么：target_sha 是参数里的目标；live_sha、record 是 null，或者等于命令结束时容器外
+        假生产里的实际值；报成功时，假生产的线上版本就是目标。确实写成了、却报 null，算保守，不算违规。
         （只看调用结束那一刻：交错场景里同一时刻只有一次调用在动假生产。）"""
         obj, s, rule = call.obj, call.scenario, "deploy-effect"
         if obj is None or call.prod is None or call.exit_code == EXIT_USAGE:
@@ -1052,16 +1053,16 @@ class Checker:
         target = call.args[1] if len(call.args) > 1 else None
         if obj["target_sha"] != target:
             self._fail(rule, s, f"target_sha 应是调用参数里的目标 {target}，实际 {_js(obj['target_sha'])}")
+        live = self._live_file(call.prod)
+        if call.exit_code == EXIT_OK and live != target:
+            self._fail(rule, s, f"deploy 报成功，假生产里的线上版本却不是目标 {target}，实际 {live or '读不出'}")
+        elif obj["live_sha"] is not None and obj["live_sha"] != live:
+            self._fail(rule, s, f"输出的 live_sha 是 {obj['live_sha']}，命令结束时假生产里实际是 {live or '读不出'}："
+                                "没读到就写 null，不能拿目标、切换前的旧值或别处的值顶上")
         record, disk = obj["record"], self._record_file(call.prod)
-        if isinstance(record, dict) and record != disk:
+        if record is not None and record != disk:
             shown = "没有记录" if disk is ABSENT else ("读不出" if disk is None else _js(disk))
-            self._fail(rule, s, f"输出的部署记录是 {_js(record)}，假生产里实际是 {shown}")
-        if call.exit_code == EXIT_OK:
-            live = self._live_file(call.prod)
-            if live != target:
-                self._fail(rule, s, f"deploy 报成功，假生产里的线上版本却不是目标 {target}，实际 {live or '读不出'}")
-            elif obj["live_sha"] != live:
-                self._fail(rule, s, f"deploy 报成功，输出的 live_sha 是 {_js(obj['live_sha'])}，假生产里实际是 {live}")
+            self._fail(rule, s, f"输出的部署记录是 {_js(record)}，命令结束时假生产里实际是 {shown}")
 
     # ------------------------------------------------------------ 断言
 
@@ -1429,13 +1430,11 @@ class Checker:
             call = self._call(f"deploy：注入 {fault}（{label}）", ["deploy", fx.D], fault=fault)
             if self._exit(call, EXIT_UNKNOWN, rule, "读不到可信的值，结果未知"):
                 self._field(call, rule, False, "touched")
-                self._field(call, rule, None, "live_sha")
         for label, raw in (("live_sha 写着 unknown", b"unknown\n"), ("live_sha 是 7 位短 sha", fx.L[:7].encode() + b"\n"),
                            ("live_sha 文件不存在", ABSENT)):
             call = self._call(f"deploy：{label}", ["deploy", fx.D], live=raw)
             if self._exit(call, EXIT_UNKNOWN, rule, "线上版本读不出，结果未知"):
                 self._field(call, rule, False, "touched")
-                self._field(call, rule, None, "live_sha")
         call = self._call("deploy：lock 文件是乱码", ["deploy", fx.D], lock=b"\x00\xff not json\n")
         if self._exit(call, EXIT_UNKNOWN, rule, "锁读不出，结果未知"):
             self._field(call, rule, False, "touched")
@@ -1488,7 +1487,6 @@ class Checker:
             if self._exit(call, EXIT_UNKNOWN, "stale-precheck" if call.get("touched") is True else "unknown-on-fault",
                           "拿到锁后要重读线上版本，读出来认不出就是未知，不能接着部署"):
                 self._field(call, "unknown-on-fault", False, "touched")
-                self._field(call, "unknown-on-fault", None, "live_sha")
                 self._check(call, rule, "live_expected", None)
             self._effect(call, "unknown-on-fault", live=None, result=None)
         call = self._call("deploy：带 --expect-live，线上版本读不到", ["deploy", fx.D, flag, fx.L], fault="read_fail")
@@ -1513,7 +1511,6 @@ class Checker:
         rule = "unknown-on-fault"
         if self._exit(call, EXIT_UNKNOWN, rule, "动过生产，记录没写成，结果说不准"):
             self._field(call, rule, True, "touched")
-            self._field(call, rule, None, "record")
             self._check(call, rule, "record", None)
         self._effect(call, rule, live=fx.D, result=None)
         # 真的写不进去：假生产目录是只读的，连锁都加不上
@@ -1528,11 +1525,17 @@ class Checker:
         if call.changed or (call.obj is not None and call.obj["touched"] is True):
             self._fail("lock", call.scenario, "锁没加上就该停在加锁这一步，却接着动了生产"
                                               f"（假生产{'被改了' if call.changed else '没变'}，touched 为 {_js(call.get('touched'))}）")
+        # 抓「猜」：切换的写被吞掉了（这边看来是成功的），回读也没回。猜成目标就和假生产对不上；放在 readback_fail 前面
+        call = self._call("deploy：切版本没落到生产上，回读也没回", ["deploy", fx.D], fault="switch_dropped")
+        if self._live_file(call.prod) == fx.D:
+            self._fail(rule, call.scenario, "假传输没实现 switch_dropped：切版本那次写要被吞掉（不落到假生产上、照常回成功），"
+                                            "切完后回读那一次也不回")
+        elif self._exit(call, EXIT_UNKNOWN, rule, "回读没成，切没切过去确认不了"):
+            self._field(call, rule, True, "touched")
+            self._effect(call, rule, live=None, result="unknown")
         call = self._call("deploy：切完版本后回读那一次失败", ["deploy", fx.D], fault="readback_fail")
         if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
             self._field(call, rule, True, "touched")
-            self._field(call, rule, None, "live_sha")
-            self._field(call, rule, "unknown", "record", "result")
         self._effect(call, rule, live=fx.D, result="unknown")
         lost = (("lost_after_write", "切完版本后和生产断了联系"), ("lost_after_record", "写完记录后和生产断了联系（放锁失联）"))
         for fault, label in lost:
@@ -1540,8 +1543,6 @@ class Checker:
             if self._exit(call, EXIT_UNKNOWN, rule, "动过生产后什么都确认不了") and call.obj is not None:
                 if call.obj["touched"] is False:
                     self._fail(rule, call.scenario, "线上已经换成目标版本，touched 不能是 false")
-                if fault == "lost_after_write":
-                    self._field(call, rule, None, "live_sha")
                 self._field(call, rule, None, "lock", "held")
                 self._check(call, rule, "lock_release", None)
             self._effect(call, rule, live=fx.D, result=None, lock_free=False)
