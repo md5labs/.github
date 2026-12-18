@@ -52,13 +52,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # 不打标签，把这次构建出的镜像 ID 传给测试：自托管 runner 可能共用一个 docker，共享标签会被并行的 run 重打
       - name: 建隔离容器的镜像
-        run: docker build -q -t deploy-contract-sandbox:self-check - < .github/scripts/deploy_contract_sandbox.Dockerfile
+        run: |
+          image="$(docker build -q - < .github/scripts/deploy_contract_sandbox.Dockerfile)"
+          [ -n "$image" ] || { echo "::error::docker build 没给出镜像 ID"; exit 1; }
+          echo "DEPLOY_CONTRACT_SANDBOX_IMAGE=$image" >> "$GITHUB_ENV"
 
       # 写路径的用例要 docker：没有隔离容器就判失败，不跳过
       - name: 跑 deploy/v1 契约测试的单元测试
-        env:
-          DEPLOY_CONTRACT_SANDBOX_IMAGE: deploy-contract-sandbox:self-check
         run: python3 -m unittest discover -s tests -p 'test_deploy_contract*.py'
 
   self-check-tests:

@@ -106,6 +106,31 @@ class GateWiringTest(unittest.TestCase):
         for t in ("ready_for_review", "converted_to_draft"):
             self.assertIn(t, types)
 
+    def test_contract_tests_use_the_image_id_built_in_this_job(self):
+        """deploy-contract-tests 可能落到共用 docker 的自托管 runner：测试要用本次构建出的镜像 ID，不用会被别的 run 重打的标签。"""
+        body = jobs()["deploy-contract-tests"]
+        build = re.search(r"(?ms)^      - name: 建隔离容器的镜像\n        run: \|\n(.*?)(?=^      - |\Z)", body)
+        self.assertIsNotNone(build, "建镜像的一步要写成 run: | 块")
+        self.assertNotRegex(body, r"DEPLOY_CONTRACT_SANDBOX_IMAGE: ", "测试步骤不能另外写死镜像")
+        self.assertNotRegex(build.group(1), r"\s-t\s|--tag", "不打共享标签")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, github_env = Path(tmp) / "bin", Path(tmp) / "github_env"
+            bin_dir.mkdir()
+            fake = bin_dir / "docker"
+            fake.write_text('#!/bin/sh\ncat > /dev/null\necho "$*" > "$FAKE_DOCKER_ARGS"\necho sha256:0123abcd\n')
+            fake.chmod(0o755)
+            env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "GITHUB_ENV": str(github_env),
+                   "FAKE_DOCKER_ARGS": str(Path(tmp) / "args")}
+            p = subprocess.run(["bash", "-e", "-c", textwrap.dedent(build.group(1))], cwd=ROOT, env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((Path(tmp) / "args").read_text().split()[:2], ["build", "-q"])
+            self.assertEqual(github_env.read_text(), "DEPLOY_CONTRACT_SANDBOX_IMAGE=sha256:0123abcd\n")
+            fake.write_text("#!/bin/sh\ncat > /dev/null\n")
+            p = subprocess.run(["bash", "-e", "-c", textwrap.dedent(build.group(1))], cwd=ROOT, env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertNotEqual(p.returncode, 0, "docker build 没给出镜像 ID 时要停")
+
     def test_concurrency_group_has_event_name(self):
         text = SELF_CHECK.read_text()
         self.assertIn("  group: ${{ github.workflow }}-${{ github.event_name }}-", text)
