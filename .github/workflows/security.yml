@@ -59,7 +59,7 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: runner 标签，JSON（如 '["self-hosted","ovh"]' 或 '"ubuntu-latest"'）
+        description: runner 标签，JSON（如 '["self-hosted","dn252"]' 或 '"ubuntu-latest"'）
         type: string
         default: '"ubuntu-latest"'
       summary-detail:

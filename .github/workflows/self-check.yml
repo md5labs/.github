@@ -1,5 +1,5 @@
-# 本仓自测：PR 上用本仓自己（同一提交）的 admission.yml 和 security.yml 跑一遍；deploy-contract.yml 拿本仓自带的
-# 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。
+# 本仓自测：PR 上用本仓自己（同一提交）的 security.yml 跑一遍；deploy-contract.yml 拿本仓自带的
+# 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。本仓每个可复用工作流都要在这里调一次（tests/test_self_check.py 核）。
 # 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
 name: self-check
 
@@ -15,15 +15,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  admission:
-    permissions:
-      contents: read
-      pull-requests: write # admission 要给 PR 打准入标签
-      statuses: write # admission 要把判定写成 head 提交的 commit status
-    uses: ./.github/workflows/admission.yml
-    with:
-      runs-on: '"ubuntu-latest"'
-
   security:
     permissions:
       contents: read
@@ -54,3 +45,17 @@ jobs:
 
       - name: 跑 deploy/v1 契约测试的单元测试
         run: python3 -m unittest discover -s tests -p 'test_deploy_contract*.py'
+
+  self-check-tests:
+    name: self-check-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 核可复用工作流、self-check 和 README 对得上
+        run: python3 -m unittest discover -s tests -p 'test_self_check.py'
