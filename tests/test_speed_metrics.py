@@ -179,7 +179,8 @@ class CiToGateTest(unittest.TestCase):
         self.assertEqual(sorted(skipped["draft"]), [1, 3], "PR 当时是 draft 的 run 剔掉（含 draft↔ready 来回切）")
         self.assertEqual(skipped["run_cancelled"], [5])
         self.assertEqual(skipped["gate_cancelled"], [6])
-        self.assertEqual(skipped["gate_pending"], [13, 14], "run 14 的 gate 在 --now 之后才出结果，不算")
+        self.assertEqual(skipped["gate_pending"], [13])
+        self.assertEqual(skipped["run_incomplete"], [14, 15], "--now 时还没跑完的 run 不算")
         self.assertEqual(skipped["no_gate"], [8])
 
     def test_run_at_exact_ready_time_counts_as_ready(self):
@@ -202,6 +203,21 @@ class CiToGateTest(unittest.TestCase):
         gh[f"repos/{REPO}/actions/runs/9/attempts/1"]["conclusion"] = "cancelled"
         c = Harness(github=gh).run("--json").json()["ci_to_gate"]
         self.assertEqual(c["skipped"]["run_cancelled"], [5, 9])
+
+    def test_unfinished_run_not_counted_even_if_gate_done(self):
+        h = Harness().run("--json")
+        c = h.json()["ci_to_gate"]
+        # run 14 的 gate 01:58 已出结果，但 --now（02:00）时 run 还在跑：口径是跑完的 CI
+        self.assertNotIn(14, {s["run_id"] for s in c["samples"]})
+        self.assertIn(14, c["skipped"]["run_incomplete"])
+        self.assertNotIn(check_runs_key("sha14"), [a[2] for a in h.gh_calls], "没跑完的 run 不用查 gate")
+
+    def test_rerun_first_attempt_unfinished_not_counted(self):
+        gh = github_fixture()
+        gh[f"repos/{REPO}/actions/runs/9/attempts/1"].update({"status": "in_progress", "conclusion": None})
+        c = Harness(github=gh).run("--json").json()["ci_to_gate"]
+        self.assertEqual(c["skipped"]["run_incomplete"], [9, 14, 15])
+        self.assertNotIn(9, {s["run_id"] for s in c["samples"]})
 
     def test_rerun_first_attempt_jobs_are_paged(self):
         gh = github_fixture()
@@ -230,13 +246,17 @@ class CiToGateTest(unittest.TestCase):
         gh = github_fixture()
         runs = gh.pop(runs_key(gh))["workflow_runs"]
         base = f"repos/{REPO}/actions/runs?event=pull_request&created="
-        gh[base + "2026-12-11T02:00:00Z..2026-12-18T02:00:00Z&per_page=100&page=1"] = {"total_count": 1500, "workflow_runs": runs[:100]}
+        # 父区间第一页只有一条没跑完的 run，有效样本全在两个子区间里
+        gh[base + "2026-12-11T02:00:00Z..2026-12-18T02:00:00Z&per_page=100&page=1"] = {"total_count": 1500, "workflow_runs": runs[:1]}
         left = [r for r in runs if r["created_at"] <= "2026-12-14T14:00:00Z"]
         right = [r for r in runs if r["created_at"] > "2026-12-14T14:00:00Z"]
         gh[base + "2026-12-11T02:00:00Z..2026-12-14T14:00:00Z&per_page=100&page=1"] = {"total_count": len(left), "workflow_runs": left}
         gh[base + "2026-12-14T14:00:01Z..2026-12-18T02:00:00Z&per_page=100&page=1"] = {"total_count": len(right), "workflow_runs": right}
         h = Harness(github=gh).run("--json")
         self.assertEqual(h.code, 0)
+        paths = [a[2] for a in h.gh_calls]
+        self.assertIn(base + "2026-12-11T02:00:00Z..2026-12-14T14:00:00Z&per_page=100&page=1", paths)
+        self.assertIn(base + "2026-12-14T14:00:01Z..2026-12-18T02:00:00Z&per_page=100&page=1", paths)
         c = h.json()["ci_to_gate"]
         self.assertEqual((c["n"], c["p50_minutes"], c["p90_minutes"]), (5, 40.0, 60.0))
 
@@ -256,18 +276,22 @@ class CiToGateTest(unittest.TestCase):
 
     def test_latest_run_without_gate_does_not_hide_older_runs(self):
         gh = github_fixture()
-        gh[check_runs_key("sha13")]["check_runs"] = []
+        # 同一个 workflow（100）里最新的几个 run（15、14、13）都没有 gate；更早的 run 有 gate，照算
+        for sha in ("sha13", "sha14", "sha15"):
+            gh[check_runs_key(sha)]["check_runs"] = []
         c = Harness(github=gh).run("--json").json()["ci_to_gate"]
         self.assertEqual(c["skipped"]["no_gate"], [8, 13])
         self.assertEqual(c["n"], 5)
 
-    def test_gate_completed_after_now_not_counted(self):
+    def test_run_finished_after_now_not_counted(self):
+        c = Harness().run("--json").json()["ci_to_gate"]
+        self.assertIn(15, c["skipped"]["run_incomplete"], "run 15 在 --now 之后才跑完、gate 才出结果，不算")
         gh = github_fixture()
-        gate = gh[check_runs_key("sha14")]["check_runs"][0]
-        gate["completed_at"] = "2026-12-18T01:59:00Z"
+        next(r for r in gh[runs_key(gh)]["workflow_runs"] if r["id"] == 15)["updated_at"] = "2026-12-18T01:59:30Z"
+        gh[check_runs_key("sha15")]["check_runs"][0].update({"started_at": "2026-12-18T01:58:30Z", "completed_at": "2026-12-18T01:59:00Z"})
         c = Harness(github=gh).run("--json").json()["ci_to_gate"]
-        self.assertEqual(c["n"], 6, "出结果早于 now 的照算")
-        self.assertEqual({s["run_id"]: s["minutes"] for s in c["samples"]}[14], 9.0)
+        self.assertEqual(c["n"], 6, "在 now 之前跑完的照算")
+        self.assertEqual({s["run_id"]: s["minutes"] for s in c["samples"]}[15], 59.0)
 
     def test_small_sample_still_reported(self):
         gh = github_fixture()

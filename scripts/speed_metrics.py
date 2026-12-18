@@ -10,7 +10,8 @@
      终点 merged_at，取中位数（偶数个取中间两个的平均）。Dependabot 和上游同步照算，JSON 里分开计数。
   2. CI 推送→gate：窗口内创建、带名叫 gate 的 job 的 pull_request run，起点 run 的 created_at，终点 gate 的
      completed_at（含排队；重跑过的 run 取第 1 次 attempt，即推送到第一次 gate 出结果）。剔掉：run（重跑过的看第 1 次
-     attempt）结论 cancelled、run 创建时 PR 是 draft、gate 结论 cancelled、gate 没出结果（没完成、skipped 或晚于 now）。
+     attempt）结论 cancelled 或在 now 之前没跑完、run 创建时 PR 是 draft、gate 结论 cancelled、gate 没出结果
+     （没完成、skipped 或晚于 now）。
      逐 run 判定。取 p50 / p90（最近秩法，见 percentile）。
   3. 昨日开单 / 关单：北京时间前一天 00:00–24:00，带 --label 标签的 Capy issue 新建数，和那天从非关闭状态进入
      Done / Canceled 的单数（按 issue 时间线，之后重开的照算）。没有 CAPY_API_KEY 时这一项是「不可用」，其余照常，退出码 0。
@@ -230,21 +231,33 @@ def fetch_runs(gh: GitHub, start: datetime, end: datetime) -> list:
     return [r for r in runs.values() if start <= parse_time(r["created_at"]) <= end]
 
 
+def attempt_verdict(attempt, now: datetime):
+    """第 1 次 attempt 要在 now 之前跑完、且没被取消；不符合时返回剔除类别。"""
+    if attempt.get("conclusion") == "cancelled":
+        return "run_cancelled"
+    if attempt.get("status") != "completed" or parse_time(attempt["updated_at"]) > now:
+        return "run_incomplete"
+    return None
+
+
 def ci_to_gate(repo: Repo, start: datetime, now: datetime):
     """逐 run 判定，不按 workflow 推断。没重跑过的 run：按提交拉一次名叫 gate 的 check run（同一提交上的
     几个 run 共用这一次调用），用 check_suite_id 对到这个 run。重跑过的 run：口径是推送到第一次 gate 出结果，
-    取消与否和 gate 都看第 1 次 attempt（attempts/1 和 attempts/1/jobs）。gate 完成时间晚于 now 的算没出结果。"""
+    取消与否和 gate 都看第 1 次 attempt（attempts/1 和 attempts/1/jobs）。口径是跑完的 CI：第 1 次 attempt 要在 now
+    之前跑完（status completed、updated_at 不晚于 now），耗时仍只算到 gate 完成；gate 完成时间晚于 now 的算没出结果。"""
     gh = repo.gh
     runs = sorted(fetch_runs(gh, start, now), key=lambda r: r["created_at"], reverse=True)
-    skipped = {k: [] for k in ("run_cancelled", "no_pr", "draft", "no_gate", "gate_cancelled", "gate_pending")}
+    skipped = {k: [] for k in ("run_cancelled", "run_incomplete", "no_pr", "draft", "no_gate", "gate_cancelled", "gate_pending")}
     gate_checks: dict[str, list] = {}
     samples = []
     for run in runs:
         created = parse_time(run["created_at"])
         rerun = run.get("run_attempt", 1) > 1
-        if not rerun and run.get("conclusion") == "cancelled":
-            skipped["run_cancelled"].append(run["id"])
-            continue
+        if not rerun:
+            verdict = attempt_verdict(run, now)
+            if verdict:
+                skipped[verdict].append(run["id"])
+                continue
         pr = repo.pr_for_run(run)
         if pr is None:
             skipped["no_pr"].append(run["id"])
@@ -254,8 +267,9 @@ def ci_to_gate(repo: Repo, start: datetime, now: datetime):
             continue
         if rerun:
             base = f"repos/{gh.repo}/actions/runs/{run['id']}/attempts/1"
-            if gh.get(base).get("conclusion") == "cancelled":
-                skipped["run_cancelled"].append(run["id"])
+            verdict = attempt_verdict(gh.get(base), now)
+            if verdict:
+                skipped[verdict].append(run["id"])
                 continue
             gates = [j for j in gh.pages(f"{base}/jobs", "jobs") if j.get("name") == "gate"]
         else:
