@@ -400,6 +400,8 @@ class FakeDeploy:
         try:
             live = self.read_live()
         except ProdError as e:
+            # 预检时比过的那一版已经不算数：锁内没读到线上版本，就比不了，live_expected 也是 null
+            expected = [check("live_expected", None, "锁内重读线上版本没成，比不了") for _ in expected]
             return self.result("deploy", None, target=target, phase="lock",
                                checks=expected + [check("read_production", None, str(e))])
         checks = self.prechecks(live, LOCK_FREE, target) + expected

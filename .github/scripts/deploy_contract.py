@@ -993,6 +993,8 @@ class Checker:
         call.after = snapshot(call.prod) if call.prod is not None else {}
         call.changed = {k: v for k, v in call.after.items() if k not in HOLD_FILES} != call._before
         self._universal(call)
+        if self.sandbox is not None and call.args[:1] == ["deploy"]:
+            self._deploy_truth(call)
         return call
 
     def _resume(self, call: Call) -> Call:
@@ -1039,6 +1041,27 @@ class Checker:
             self._fail("untouched", s, f"deploy 退出 {call.exit_code}（没动生产），但假生产被改了")
         elif isinstance(call.raw, dict) and call.raw.get("touched") is False:
             self._fail("untouched", s, "deploy 输出说 touched=false，但假生产被改了")
+
+    def _deploy_truth(self, call: Call) -> None:
+        """每次 deploy 都把输出对回调用参数和容器外假生产的实际状态，不信被测命令自己说的：target_sha 是参数里的目标；
+        输出里有部署记录时，它就是假生产里现在那一条；报成功时，假生产的线上版本就是目标，输出的 live_sha 也是它。
+        （只看调用结束那一刻：交错场景里同一时刻只有一次调用在动假生产。）"""
+        obj, s, rule = call.obj, call.scenario, "deploy-effect"
+        if obj is None or call.prod is None or call.exit_code == EXIT_USAGE:
+            return
+        target = call.args[1] if len(call.args) > 1 else None
+        if obj["target_sha"] != target:
+            self._fail(rule, s, f"target_sha 应是调用参数里的目标 {target}，实际 {_js(obj['target_sha'])}")
+        record, disk = obj["record"], self._record_file(call.prod)
+        if isinstance(record, dict) and record != disk:
+            shown = "没有记录" if disk is ABSENT else ("读不出" if disk is None else _js(disk))
+            self._fail(rule, s, f"输出的部署记录是 {_js(record)}，假生产里实际是 {shown}")
+        if call.exit_code == EXIT_OK:
+            live = self._live_file(call.prod)
+            if live != target:
+                self._fail(rule, s, f"deploy 报成功，假生产里的线上版本却不是目标 {target}，实际 {live or '读不出'}")
+            elif obj["live_sha"] != live:
+                self._fail(rule, s, f"deploy 报成功，输出的 live_sha 是 {_js(obj['live_sha'])}，假生产里实际是 {live}")
 
     # ------------------------------------------------------------ 断言
 
@@ -1452,6 +1475,22 @@ class Checker:
             if self._refused_untouched(call, rule, "线上不是批准时那一版"):
                 self._check(call, rule, "live_expected", False)
                 self._field(call, rule, live, "live_sha")
+        # 预检时线上就是批准时那一版，拿到锁后重读却读不出：比不了，live_expected 只能是 null，什么都不写，锁放掉
+        call = self._start("deploy：带 --expect-live，锁内重读线上版本认不出", ["deploy", fx.D, flag, fx.L],
+                           fault="hold_before_lock")
+        if not self._held(call):
+            self._finish(call)
+            self._fail("stale-precheck", call.scenario, "没有停在加锁前（假传输要实现 hold_before_lock）")
+        else:
+            (call.prod / "live_sha").write_bytes(b"unknown\n")
+            self._resume(call)
+            # 没重读就接着部署了，是锁内重读那一条的毛病；重读了但没报未知，才是 unknown-on-fault
+            if self._exit(call, EXIT_UNKNOWN, "stale-precheck" if call.get("touched") is True else "unknown-on-fault",
+                          "拿到锁后要重读线上版本，读出来认不出就是未知，不能接着部署"):
+                self._field(call, "unknown-on-fault", False, "touched")
+                self._field(call, "unknown-on-fault", None, "live_sha")
+                self._check(call, rule, "live_expected", None)
+            self._effect(call, "unknown-on-fault", live=None, result=None)
         call = self._call("deploy：带 --expect-live，线上版本读不到", ["deploy", fx.D, flag, fx.L], fault="read_fail")
         if self._exit(call, EXIT_UNKNOWN, "unknown-on-fault", "线上版本读不到，比不了"):
             self._check(call, rule, "live_expected", None)
@@ -1485,9 +1524,14 @@ class Checker:
         finally:
             prod.chmod(0o755)
         self._exit(call, EXIT_UNKNOWN, rule, "锁加不上（写失败），结果说不准")
+        # 目录只读挡得住新建 lock、record，挡不住改写已有的 live_sha：锁没加上就得停，不能接着切版本
+        if call.changed or (call.obj is not None and call.obj["touched"] is True):
+            self._fail("lock", call.scenario, "锁没加上就该停在加锁这一步，却接着动了生产"
+                                              f"（假生产{'被改了' if call.changed else '没变'}，touched 为 {_js(call.get('touched'))}）")
         call = self._call("deploy：切完版本后回读那一次失败", ["deploy", fx.D], fault="readback_fail")
         if self._exit(call, EXIT_UNKNOWN, rule, "线上换了，但回读没成，结果确认不了"):
             self._field(call, rule, True, "touched")
+            self._field(call, rule, None, "live_sha")
             self._field(call, rule, "unknown", "record", "result")
         self._effect(call, rule, live=fx.D, result="unknown")
         lost = (("lost_after_write", "切完版本后和生产断了联系"), ("lost_after_record", "写完记录后和生产断了联系（放锁失联）"))
@@ -1496,6 +1540,8 @@ class Checker:
             if self._exit(call, EXIT_UNKNOWN, rule, "动过生产后什么都确认不了") and call.obj is not None:
                 if call.obj["touched"] is False:
                     self._fail(rule, call.scenario, "线上已经换成目标版本，touched 不能是 false")
+                if fault == "lost_after_write":
+                    self._field(call, rule, None, "live_sha")
                 self._field(call, rule, None, "lock", "held")
                 self._check(call, rule, "lock_release", None)
             self._effect(call, rule, live=fx.D, result=None, lock_free=False)

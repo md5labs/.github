@@ -57,7 +57,8 @@ sha 参数一律是 40 位小写十六进制，分支名、标签、短 sha 都�
   `record` 是 null，`checks` 里不会有 `live_unchanged`。其余检查项照常判、照常报（`descendant` 等仍按读到的线上版本判）。
 - 线上版本没读成时整体是未知（退出 30），`live_expected` 是 null，不能写 true 或 false。
 - `deploy` 拿到锁以后的锁内重读（`live_unchanged`）照旧：预检时读到的就是批准时那一版，锁内重读又和预检一致，
-  部署的区间就是批准的那个。
+  部署的区间就是批准的那个。锁内重读没读成时，预检那次比较不再算数：`live_expected` 写 null，整体未知（退出 30），
+  什么都不写，锁放掉。
 - `deploy` 动过生产（`touched` 为 true）时 `live_expected` 必须是 true。
 - **不带这个参数时行为完全不变**：输出里不出现 `live_expected`，现有调用方不用改。
 
@@ -226,7 +227,8 @@ stdout 的最后一行（结尾的换行不算）是一个写在一行里的 JSO
   capability 全空；根文件系统只读；容器里写进工作目录的标记，容器外读得到（假生产真的挂进去了）。
   本仓的自测另有对照组：同样的探测放进有网的容器、把一个假 `~/.ssh` 挂进去，都会被它报出来。
 - **在容器外核对假生产**：每次调用前后给假生产目录做内容快照；`deploy` 之后直接读目录里的 `live_sha`、`lock`、`record`，
-  不信被测命令自己说的。
+  不信被测命令自己说的。每次 `deploy` 都要对得上（规则 `deploy-effect`）：`target_sha` 就是参数里的目标；输出里有部署记录时，
+  它和假生产里现在那条逐字段相同；报成功时，假生产的线上版本就是目标，输出的 `live_sha` 也是它。
 
 在这之上还有两条「出错就停」：
 
@@ -288,15 +290,16 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 | `read_fail` | 每次碰生产都失败（像 ssh 退出 255） | 退出 30；没读到的都是 null；生产不变。`has_migrations` 不碰生产，照常判 |
 | `timeout` | 每次碰生产都挂住不回 | 期限内退出 30，其余同上 |
 | `write_fail` | `deploy` 切版本（写 `live_sha`）那一步明确失败 | 退出 20，`touched` 为 true，记录是这次的 `failed`，锁放掉 |
-| `readback_fail` | 切完版本后回读线上那一次没回 | 退出 30，`touched` 为 true，记录是这次的 `unknown`，锁放掉 |
-| `lost_after_write` | 切完版本后和生产断了联系，之后的读写、放锁都失败 | 退出 30，`lock.held` 为 null、`lock_release` 为 null，锁留在生产上 |
-| `lost_after_record` | 写完记录后断了联系（放锁失联） | 同上 |
+| `readback_fail` | 切完版本后回读线上那一次没回 | 退出 30，`touched` 为 true，`live_sha` 为 null（没读到，不能填目标），记录是这次的 `unknown`，锁放掉 |
+| `lost_after_write` | 切完版本后和生产断了联系，之后的读写、放锁都失败 | 退出 30，`live_sha` 为 null，记录没写成（输出不能编一条），`lock.held` 为 null、`lock_release` 为 null，锁留在生产上 |
+| `lost_after_record` | 写完记录后断了联系（放锁失联） | 退出 30，输出的记录就是假生产里写成的那条，`lock.held`、`lock_release` 为 null，锁留在生产上 |
 | `hold_before_lock` | 停在加锁之前：在假生产里建 `hold_before_lock.waiting`，等契约测试建 `hold_before_lock.resume` 再走 | 用来排两次部署交错、抢锁 |
 | `hold_after_lock` | 停在加锁之后，文件名同理 | 同上；带 `--expect-live` 而对不上时不该走到这里 |
 
 此外还有两种不靠注入、文件系统真的报错的情况：假生产里 `record` 是个目录（记录怎么写都会出错：退出 30、`touched` 为 true、
-`record` 为 null、`checks` 里 `record` 为 null，锁照样放掉）；假生产目录是只读的（锁加不上：退出 30）。两种都要给出合规的
-最后一行 JSON。
+`record` 为 null、`checks` 里 `record` 为 null，锁照样放掉）；假生产目录是只读的（锁加不上：退出 30，
+停在加锁这一步：只读挡不住改写已有的 `live_sha`，但锁没加上就不能接着切版本，假生产不能变，`touched` 不能是 true）。
+两种都要给出合规的最后一行 JSON。
 
 ### 测试组和规则
 
@@ -315,7 +318,7 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
   不带这个参数时输出里不许有 `live_expected`，这一条在每个场景上都核。
 - `deploy`：第一次部署成功，并在容器外核对假生产的线上版本、记录、锁真的变了（这一步不成立，后面的 deploy 都不发）；
   和 `plan` 一样的八种拒绝、锁被别人占着（别人的锁不能动）；带 `--expect-live` 对得上时成功、对不上时在任何写操作之前拒绝
-  （停顿点放在加锁之后，走到那里就判红）；上面注入表里的写路径出错和两种真的写不进去；两次部署交错（甲停在加锁前、乙部署完，
+  （停顿点放在加锁之后，走到那里就判红）、预检对得上但锁内重读认不出时未知（`live_expected` 为 null）；上面注入表里的写路径出错和两种真的写不进去；两次部署交错（甲停在加锁前、乙部署完，
   甲在锁内重读后必须拒绝，两种排法，其中一种带 `--expect-live`）；部署进行中锁真的在、别人的 plan / deploy 被挡住；两次都过了
   预检时只有一个拿到锁；读失败、超时、线上版本或锁认不出；目标 sha 仓里没有；`deploy` 的各种用法错。
 - `verify`：线上就是要核的版本（退出 0）、不是（退出 10，不通过不能退出 0）；读失败、超时、认不出（退出 30）；用法错。
@@ -330,7 +333,7 @@ A ── L ── D ── M ── N ── R ── E   默认分支  D 可以
 | `exit-code`、`exit-ok-touched`、`checks` | 退出码在契约里；退出码、`ok`、`touched`、检查项对得上 |
 | `status`、`plan`、`deploy`、`verify`、`has-migrations` | 各子命令必须有的检查项和字段，字段之间不矛盾 |
 | `untouched` | 只读子命令、`deploy` 拒绝或说没动生产时，假生产没被改 |
-| `deploy-effect` | `deploy` 报成功时，假生产的线上版本、记录真的变了 |
+| `deploy-effect` | `deploy` 的输出对得上参数和假生产：`target_sha` 是参数里的目标，输出的记录就是假生产里那条，报成功时线上版本真的是目标 |
 | `deploy-failure` | 动过生产后明确失败：退出 20，留 `failed` 记录，锁放掉 |
 | `stale-precheck` | 两次部署交错时，锁内重读发现线上变了就拒绝，不覆盖别人部署的版本 |
 | `unknown-on-fault`、`deadline` | 读不到、认不出、写不成时报未知；没读到的字段是 null，依赖它的检查项也是 null，不拿别处的值顶上；命令自带超时 |

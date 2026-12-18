@@ -12,10 +12,8 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -33,12 +31,6 @@ WORKERS = 6  # 在开发机上跑时总并发不超过 6
 sandbox_image = base.sandbox_image
 def write_path_fakes() -> list:
     return sorted(p for p in FAKES.glob("bad_*.py") if "\nWRITE_PATH = True" in p.read_text(encoding="utf-8"))
-
-
-def differs_within_contract(path: Path) -> set:
-    """样本自己声明的、和合规实现不一样但不违反契约的场景（样本里要写明为什么合契约）。"""
-    found = re.search(r"^DIFFERS_WITHIN_CONTRACT = \((.*?)\)$", path.read_text(encoding="utf-8"), re.M | re.S)
-    return set(ast.literal_eval("(" + found.group(1) + ")")) if found else set()
 
 
 def normalized(call: dc.Call) -> tuple:
@@ -248,6 +240,10 @@ class SandboxRunTest(unittest.TestCase):
                 self.assertNotIn("hold_after_lock.waiting", call.after, "没走到加锁之后")
         call = self.scenario("deploy：带 --expect-live，线上就是批准时那一版")
         self.assertEqual((call.exit_code, call.check("live_expected")), (0, True))
+        call = self.scenario("deploy：带 --expect-live，锁内重读线上版本认不出")
+        self.assertEqual((call.exit_code, call.obj["touched"], call.obj["live_sha"], call.check("live_expected")),
+                         (30, False, None, None), "锁内没读到线上版本，预检那次比较不算数")
+        self.assertNotIn("lock", call.after, "锁放掉了")
 
     def test_interleaved_deploys_and_lock_contention(self):
         for name in ("deploy 交错：甲（目标 L）停在加锁前", "deploy 交错：甲（目标 D，批准时线上是 A）停在加锁前"):
@@ -276,6 +272,9 @@ class SandboxRunTest(unittest.TestCase):
                 if touched is not None:
                     self.assertIs(call.obj["touched"], touched)
                 self.assertEqual(dc.judge(call.exit_code, call.stdout)[1], [])
+        call = self.scenario("deploy：假生产目录只读，锁加不上")
+        self.assertEqual((call.changed, call.obj["touched"]), (False, False), "锁没加上就停，不切版本")
+        self.assertIsNone(self.scenario("deploy：切完版本后回读那一次失败").obj["live_sha"], "没读到就是 null，不填目标")
         for name in ("deploy：切完版本后和生产断了联系", "deploy：写完记录后和生产断了联系（放锁失联）"):
             call = self.scenario(name)
             self.assertIs(call.check("lock_release"), None)
@@ -306,9 +305,8 @@ def _write_fake_case(path: Path):
                          f"{path.name} 是崩了，不是违反契约")
         red = {f.scenario for f in checker.failures}
         want = {c.scenario: normalized(c) for c in baseline.calls}
-        allowed = red | differs_within_contract(path)
         strayed = [c.scenario for c in checker.calls
-                   if c.scenario not in allowed and not c.scenario.startswith("握手") and normalized(c) != want[c.scenario]]
+                   if c.scenario not in red and not c.scenario.startswith("握手") and normalized(c) != want[c.scenario]]
         self.assertEqual(strayed, [], f"{path.name} 在没被判红的场景里也偏离了合规实现")
     test.__doc__ = path.name
     return test
