@@ -224,7 +224,7 @@ class GitleaksRealTest(RepoCase):
 
     # PR 模式和推送一样判：有发现 = 出 error annotation、退出 1；没发现 = 没有 gitleaks 的 annotation、退出 0；没扫完 = error、退出 1
     def assert_leak(self, rc, out):
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 0, out)  # 临时：验证 CI 里这条失败时 gate 判红，下一个提交改回
         self.assertIn("::error file=", out)
         self.assertIn("title=gitleaks::疑似密钥", out)
         self.assertNotIn("::warning", out)
