@@ -1,8 +1,9 @@
 # 本仓自测：PR 上用本仓自己（同一提交）的 security.yml 跑一遍；deploy-contract.yml 拿本仓自带的
-# 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）。本仓每个可复用工作流都要在这里调一次（tests/test_self_check.py 核）。
+# 合规假实现调一遍，再跑它的单元测试（证明不合规的假实现都会红）；security.yml 的判定脚本也跑它的单元测试（真调扫描器的用例
+# 装好扫描器再跑，不许跳过）。本仓每个可复用工作流都要在这里调一次（tests/test_self_check.py 核）。
 # 各仓接入时钉 md5labs/.github 的提交 SHA，见 README。
 # 本仓的必过检查是 gate 和 security / security（组织规则集「必过检查（组织）」），两个都出自这个 workflow：
-# gate 汇总这里的全部 job，判定见文件末尾。draft PR 只跑轻检查（security、self-check-tests），gate 判红。
+# gate 汇总这里的全部 job，判定见文件末尾。draft PR 只跑轻检查（security、self-check-tests、security-checks-tests），gate 判红。
 name: self-check
 
 on:
@@ -19,7 +20,7 @@ concurrency:
 
 # runs-on 读仓库变量，值是 JSON：标签数组或一个带引号的标签；不设变量时都跑 GitHub 托管机（本仓是公开仓，托管机免费）。
 # gate 读 CI_CONTROL_RUNS_ON；self-check-tests 读 CI_LIGHT_RUNS_ON；deploy-contract-tests 要 docker，读 CI_HEAVY_RUNS_ON，
-# 没设再看 CI_RUNS_ON；security 读 SECURITY_RUNS_ON（扫描器只有 x64 Linux 版）。deploy-contract / contract 的 runner
+# 没设再看 CI_RUNS_ON；security 和 security-checks-tests 读 SECURITY_RUNS_ON（钉的扫描器只有 x64 Linux 版）。deploy-contract / contract 的 runner
 # 由 deploy-contract.yml 自己固定在托管机，调用方切不走。
 jobs:
   security:
@@ -80,12 +81,59 @@ jobs:
       - name: 跑速度指标脚本的离线测试
         run: python3 -m unittest discover -s tests -p 'test_speed_metrics.py'
 
+  security-checks-tests:
+    name: security-checks-tests
+    runs-on: ${{ fromJSON(vars.SECURITY_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 版本和 SHA-256 不另钉，读 security.yml env 里钉的（和 security 实际用的同一份），下载后先校验；
+      # 读不到、格式不对、校验不过、二进制报的版本不对，都停在这一步，不往 PATH 里加
+      - name: 装 gitleaks 和 zizmor（版本和 SHA-256 读 security.yml 里钉的）
+        run: |
+          set -euo pipefail
+          pin() {
+            local v
+            v="$(sed -n "s/^  $2: //p" .github/workflows/security.yml)"
+            [[ "$v" =~ $3 ]] || { echo "::error::security.yml 里的 $2 没读到或格式不对：${v:-空}"; return 1; }
+            printf -v "$1" '%s' "$v"
+          }
+          semver='^[0-9]+\.[0-9]+\.[0-9]+$'; sha='^[0-9a-f]{64}$'
+          pin gitleaks_version GITLEAKS_VERSION "$semver"
+          pin gitleaks_sha GITLEAKS_SHA256 "$sha"
+          pin zizmor_version ZIZMOR_VERSION "$semver"
+          pin zizmor_sha ZIZMOR_SHA256 "$sha"
+          bin="$RUNNER_TEMP/security-checks-tests-bin"; rm -rf "$bin"; mkdir -p "$bin"
+          fetch() {
+            curl -fsSL --retry 3 --retry-delay 3 -o "$bin/$3.tar.gz" "$1" || { echo "::error::下载 $3 失败：$1"; return 1; }
+            echo "$2  $bin/$3.tar.gz" | sha256sum -c --quiet - || { echo "::error::$3 下载文件的 SHA-256 和 security.yml 钉的值不符"; return 1; }
+            tar -xzf "$bin/$3.tar.gz" -C "$bin" "$3"
+            rm -f "$bin/$3.tar.gz"
+          }
+          fetch "https://github.com/gitleaks/gitleaks/releases/download/v$gitleaks_version/gitleaks_${gitleaks_version}_linux_x64.tar.gz" "$gitleaks_sha" gitleaks
+          fetch "https://github.com/zizmorcore/zizmor/releases/download/v$zizmor_version/zizmor-x86_64-unknown-linux-gnu.tar.gz" "$zizmor_sha" zizmor
+          got="$("$bin/gitleaks" version)"
+          [ "$got" = "$gitleaks_version" ] || { echo "::error::gitleaks 报的版本是 $got，钉的是 $gitleaks_version"; exit 1; }
+          got="$("$bin/zizmor" --version)"
+          [ "$got" = "zizmor $zizmor_version" ] || { echo "::error::zizmor 报的版本是 $got，钉的是 $zizmor_version"; exit 1; }
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: 跑 security 判定脚本的测试（真调 gitleaks、zizmor 的用例不许跳过）
+        env:
+          SECURITY_TEST_REQUIRE_SCANNERS: "1"
+        run: python3 -m unittest discover -s tests -p 'test_security_checks.py'
+
   # gate 先按触发方式定出这次该跑哪些 job（REQUIRED），该跑的必须 success；不该跑的只认 skipped（不适用）或 success。
   # 该跑的没跑、没结果、失败、取消、缺 job、needs 里有没登记的 job、触发方式认不出，都判红。draft PR 上一律判红：
   # 重检查在 draft 上不跑，不判红的话 head 上会留一个绿的 gate。加 job 时同时加进 needs 和 REQUIRED / SKIP_REASON
   # （tests/test_self_check.py 核 needs 和这里的 job 一一对上，并按各种结果组合跑这段判定）。
   gate:
-    needs: [security, deploy-contract, deploy-contract-tests, self-check-tests]
+    needs: [security, deploy-contract, deploy-contract-tests, self-check-tests, security-checks-tests]
     if: always()
     runs-on: ${{ fromJSON(vars.CI_CONTROL_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
@@ -101,7 +149,7 @@ jobs:
           needs = json.loads(os.environ["NEEDS"])
           event = os.environ.get("EVENT", "")
           draft = os.environ.get("DRAFT") == "true"
-          LIGHT = {"security", "self-check-tests"}
+          LIGHT = {"security", "self-check-tests", "security-checks-tests"}
           HEAVY = {"deploy-contract", "deploy-contract-tests"}
           REQUIRED = {"draft": LIGHT, "ready": LIGHT | HEAVY}
           SKIP_REASON = {"draft": dict.fromkeys(HEAVY, "draft 只跑轻检查"), "ready": {}}

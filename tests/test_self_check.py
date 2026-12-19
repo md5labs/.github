@@ -11,7 +11,10 @@ import json
 import os
 import re
 import subprocess
+import hashlib
+import io
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -91,6 +94,7 @@ class GateWiringTest(unittest.TestCase):
             "gate": "${{ fromJSON(vars.CI_CONTROL_RUNS_ON || '\"ubuntu-latest\"') }}",
             "self-check-tests": "${{ fromJSON(vars.CI_LIGHT_RUNS_ON || '\"ubuntu-latest\"') }}",
             "deploy-contract-tests": "${{ fromJSON(vars.CI_HEAVY_RUNS_ON || vars.CI_RUNS_ON || '\"ubuntu-latest\"') }}",
+            "security-checks-tests": "${{ fromJSON(vars.SECURITY_RUNS_ON || '\"ubuntu-latest\"') }}",
         }
         for name, want in expect.items():
             with self.subTest(name):
@@ -135,6 +139,120 @@ class GateWiringTest(unittest.TestCase):
         text = SELF_CHECK.read_text()
         self.assertIn("  group: ${{ github.workflow }}-${{ github.event_name }}-", text)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", text)
+
+
+SCANNER_PINS = ("GITLEAKS_VERSION", "GITLEAKS_SHA256", "ZIZMOR_VERSION", "ZIZMOR_SHA256")
+
+
+def security_pins() -> dict[str, str]:
+    text = (WORKFLOWS / "security.yml").read_text()
+    return {key: re.search(rf"(?m)^  {key}: (\S+)$", text).group(1) for key in SCANNER_PINS}
+
+
+def fake_release(name: str, version_output: str) -> bytes:
+    """假发布包：tar.gz 里只有一个可执行文件 name，运行时打印 version_output。"""
+    data = f"#!/bin/sh\necho '{version_output}'\n".encode()
+    info = tarfile.TarInfo(name)
+    info.size, info.mode = len(data), 0o755
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class SecurityChecksTestsJobTest(unittest.TestCase):
+    """security-checks-tests 在 PR 上跑 tests/test_security_checks.py；真调 gitleaks、zizmor 的用例要真跑：
+    扫描器按 security.yml 钉的版本和 SHA-256 装，校验不过就停；测试带 SECURITY_TEST_REQUIRE_SCANNERS=1，没装上就红。"""
+
+    def body(self) -> str:
+        self.assertIn("security-checks-tests", jobs(), "self-check 里要有 security-checks-tests")
+        return jobs()["security-checks-tests"]
+
+    def install_block(self) -> str:
+        found = re.search(r"(?ms)^      - name: 装 gitleaks 和 zizmor[^\n]*\n        run: \|\n(.*?)(?=^      - |\Z)", self.body())
+        self.assertIsNotNone(found, "装扫描器的一步要写成 run: | 块")
+        return textwrap.dedent(found.group(1))
+
+    def test_runs_security_tests_after_installing_scanners(self):
+        body = self.body()
+        run = "python3 -m unittest discover -s tests -p 'test_security_checks.py'"
+        self.assertIn(run, body)
+        self.assertIn('          SECURITY_TEST_REQUIRE_SCANNERS: "1"\n', body)
+        self.assertLess(body.index("装 gitleaks 和 zizmor"), body.index(run))
+        self.assertNotIn("continue-on-error", body)
+
+    def test_scanner_pins_come_only_from_security_yml(self):
+        text = SELF_CHECK.read_text()
+        for key, value in security_pins().items():
+            with self.subTest(key):
+                self.assertNotIn(value, text, "self-check 不另钉扫描器版本或 SHA-256，读 security.yml 的")
+
+    def run_install(self, pins: dict[str, str], assets: dict[str, bytes]) -> tuple[subprocess.CompletedProcess, str, list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / ".github" / "workflows").mkdir(parents=True)
+            (tmp / ".github" / "workflows" / "security.yml").write_text(
+                "env:\n" + "".join(f"  {k}: {v}\n" for k, v in pins.items()))
+            dl, bin_dir, runner_temp = tmp / "dl", tmp / "bin", tmp / "runner"
+            for d in (dl, bin_dir, runner_temp):
+                d.mkdir()
+            for name, data in assets.items():
+                (dl / name).write_bytes(data)
+            curl = bin_dir / "curl"
+            curl.write_text('#!/bin/sh\nout=""; url=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; '
+                            '--retry|--retry-delay) shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\n'
+                            'echo "$url" >> "$FAKE_CURL_LOG"\ncp "$FAKE_DL/$(basename "$url")" "$out" 2>/dev/null || exit 22\n')
+            curl.chmod(0o755)
+            log, github_path = tmp / "curl.log", tmp / "github_path"
+            env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "RUNNER_TEMP": str(runner_temp),
+                   "GITHUB_PATH": str(github_path), "FAKE_DL": str(dl), "FAKE_CURL_LOG": str(log)}
+            p = subprocess.run(["bash", "-e", "-c", self.install_block()], cwd=tmp, env=env, capture_output=True,
+                               text=True, check=False)
+            added = github_path.read_text() if github_path.exists() else ""
+            tools = sorted(f.name for f in Path(added.strip()).iterdir()) if added.strip() else []
+            return p, added, tools
+
+    def release(self, gitleaks_out: str = "8.0.0", zizmor_out: str = "zizmor 1.0.0") -> tuple[dict, dict]:
+        g, z = fake_release("gitleaks", gitleaks_out), fake_release("zizmor", zizmor_out)
+        pins = {"GITLEAKS_VERSION": "8.0.0", "GITLEAKS_SHA256": hashlib.sha256(g).hexdigest(),
+                "ZIZMOR_VERSION": "1.0.0", "ZIZMOR_SHA256": hashlib.sha256(z).hexdigest()}
+        return pins, {"gitleaks_8.0.0_linux_x64.tar.gz": g, "zizmor-x86_64-unknown-linux-gnu.tar.gz": z}
+
+    def test_install_puts_pinned_scanners_on_path(self):
+        pins, assets = self.release()
+        p, added, tools = self.run_install(pins, assets)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(added.splitlines()), 1, added)
+        self.assertEqual(tools, ["gitleaks", "zizmor"], "PATH 里加的目录只放两个扫描器，压缩包删掉")
+
+    def test_install_stops_on_checksum_mismatch(self):
+        for key in ("GITLEAKS_SHA256", "ZIZMOR_SHA256"):
+            with self.subTest(key):
+                pins, assets = self.release()
+                p, added, _ = self.run_install({**pins, key: "0" * 64}, assets)
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("SHA-256", p.stdout + p.stderr)
+                self.assertEqual(added, "", "校验不过不能加进 PATH")
+
+    def test_install_stops_on_missing_or_malformed_pin(self):
+        pins, assets = self.release()
+        for key in SCANNER_PINS:
+            for broken in (None, "latest"):
+                with self.subTest(key=key, value=broken):
+                    changed = {k: v for k, v in pins.items() if k != key}
+                    if broken:
+                        changed[key] = broken
+                    p, added, _ = self.run_install(changed, assets)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertIn(key, p.stdout + p.stderr)
+                    self.assertEqual(added, "")
+
+    def test_install_stops_when_binary_reports_another_version(self):
+        for kwargs in ({"gitleaks_out": "8.9.9"}, {"zizmor_out": "zizmor 1.9.9"}):
+            with self.subTest(**kwargs):
+                p, added, _ = self.run_install(*self.release(**kwargs))
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertEqual(added, "")
 
 
 class GateVerdictTest(unittest.TestCase):

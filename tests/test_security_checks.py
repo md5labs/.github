@@ -1,6 +1,7 @@
 """security_checks.py（security.yml 的判断逻辑）的测试。只用标准库：python3 -m unittest discover -s tests（在仓根）。
 
-装了 gitleaks 的机器上会多跑几条真调 gitleaks 的用例（没装就跳过）。"""
+装了 gitleaks / zizmor 的机器上会多跑几条真调扫描器的用例（没装就跳过）；CI 上装好两样再跑，
+并设 SECURITY_TEST_REQUIRE_SCANNERS=1，没装上就红。"""
 
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "security_checks.py"
 # 可选：拿真实锁文件再核一遍（本机有就设环境变量，CI 上没有就跳过）
 REAL_NPM_LOCK = Path(os.environ.get("SECURITY_TEST_NPM_LOCK", "/nonexistent"))
+# CI（self-check 的 security-checks-tests）设成 1：真调 gitleaks、zizmor 的用例不许因为没装而整组跳过
+REQUIRE_SCANNERS = os.environ.get("SECURITY_TEST_REQUIRE_SCANNERS") == "1"
 
 _spec = importlib.util.spec_from_file_location("security_checks", SCRIPT)
 sc = importlib.util.module_from_spec(_spec)
@@ -197,6 +200,14 @@ class GitleaksVerdictTest(RepoCase):
     def test_push_scanner_crash_still_raises(self):
         with self.assertRaises(FileNotFoundError):
             self.run_cmd("push", exc=FileNotFoundError("gitleaks"))
+
+
+class ScannersInstalledTest(unittest.TestCase):
+    @unittest.skipUnless(REQUIRE_SCANNERS, "没设 SECURITY_TEST_REQUIRE_SCANNERS=1")
+    def test_real_scanners_are_on_path(self):
+        for tool in ("gitleaks", "zizmor"):
+            with self.subTest(tool):
+                self.assertIsNotNone(shutil.which(tool), f"要求真跑 {tool} 的用例，PATH 里却没有 {tool}")
 
 
 @unittest.skipUnless(shutil.which("gitleaks"), "没装 gitleaks")
