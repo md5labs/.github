@@ -5,8 +5,8 @@
 cwd 是被检查仓的检出目录。子命令：
   prep          算改动文件、标 AI 配置 / 扫描器配置改动，写 GITHUB_OUTPUT 和 summary
   pin-configs   PR 上把扫描器配置换回 base 分支的版本（base 没有就删掉），PR 不能自己关检查
-  gitleaks      PR 上扫净改动（merge-base..head 的 diff 新增行 + 改动文件在 head 的完整内容），只提示、不红；
-                推送 / 定时用 gitleaks dir 扫整棵树，有发现或没扫完（git 出错、区间取不到、退出码不对、日志有 ERR、没报告）红，
+  gitleaks      PR 上扫净改动（merge-base..head 的 diff 新增行 + 改动文件在 head 的完整内容），
+                推送 / 定时用 gitleaks dir 扫整棵树；哪种模式有发现或没扫完（git 出错、区间取不到、退出码不对、日志有 ERR、没报告）都红，
                 不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）；
                 推送改了仓根 .gitleaks.toml / .gitleaksignore 的按推送前的版本扫，并判红要人工确认
   osv           osv-scanner 扫锁文件；PR 改了锁文件时对比 base，新出现的按 blocking_reason 定红不红
@@ -529,30 +529,17 @@ def run_gitleaks(mode: str, base: str, head: str, report: str) -> tuple[str | No
     return problem, stats
 
 
-# PR 上的密钥扫描只提示、不挡（误红 / 假绿还没收敛，见仓里的跟踪 Issue）；推送 / 定时扫整棵树照常会红，
-# 但 gitleaks dir 不扫二进制文件，也跳过它默认放行的路径（锁文件、图片、pdf、node_modules 等）。
-GITLEAKS_PR_NOTE = ("**PR 上的密钥扫描目前只提示。合并后推送主干的全量扫描有发现会红，"
-                    "但不覆盖二进制文件和 gitleaks 默认放行的路径（锁文件、图片、pdf、node_modules 等）。**")
-
-
 def cmd_gitleaks() -> int:
     mode, base, head = os.environ["MODE"], os.environ["BASE"], os.environ["HEAD_SHA"]
     detail = os.environ.get("DETAIL") == "true"
-    advisory = mode == "pr"
-    level = "warning" if advisory else "error"
-    note = [GITLEAKS_PR_NOTE, ""] if advisory else []
+    note = []
     report = os.path.join(reports_dir(), "gitleaks.json")
-    try:
-        problem, stats = run_gitleaks(mode, base, head, report)
-    except Exception as e:  # PR 上扫描器自己崩了也只告警；推送 / 定时照常抛出、判红
-        if not advisory:
-            raise
-        problem, stats = f"扫描出错：{type(e).__name__}: {e}", {}
+    problem, stats = run_gitleaks(mode, base, head, report)
     if problem:
         no_verdict()
-        annotate(level, f"gitleaks 没扫完：{problem}", title="gitleaks")
-        write_summary(note + ["## gitleaks", "", f"**没扫完：{problem}**", ""])
-        return 0 if advisory else 1
+        annotate("error", f"gitleaks 没扫完：{problem}", title="gitleaks")
+        write_summary(["## gitleaks", "", f"**没扫完：{problem}**", ""])
+        return 1
     cfg_changed = stats.get("config_changed") or []
     if cfg_changed:
         # 推送带进来的放行规则（.gitleaks.toml 的 allowlist、.gitleaksignore）可能把密钥藏掉：已用推送前的版本扫，另外要人看一眼
@@ -582,12 +569,12 @@ def cmd_gitleaks() -> int:
             if len(leaks) > 300:
                 lines.append(f"| … | | 另有 {len(leaks) - 300} 处{'见 artifact' if detail else '没列出'} |")
             for l in leaks[:50]:  # annotation 每个 step 最多显示 10 条错误，多打无用
-                annotate(level, f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
+                annotate("error", f"疑似密钥（{l.get('RuleID', '')}）", file=l.get("File", ""), line=l.get("StartLine", 1), title="gitleaks")
             lines.append("")
         lines.append("确认是误报的，把 report 里的 Fingerprint（PR 上是 `文件:规则:行:内容哈希`，推送 / 定时是 `文件:规则:行`）加进仓根 `.gitleaksignore`（PR 上用的是 base 分支的版本，要先合进默认分支，且只放行 PR 没新增的行）；"
                      "真密钥先作废再从历史里清掉。")
     write_summary(note + lines)
-    return 1 if (leaks and not advisory) or cfg_changed else 0
+    return 1 if leaks or cfg_changed else 0
 
 
 # ---------------------------------------------------------------- osv-scanner
