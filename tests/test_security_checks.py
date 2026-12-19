@@ -136,8 +136,8 @@ class GitleaksProblemTest(unittest.TestCase):
         self.assertIn("没生成报告", sc.gitleaks_problem(0, "", False))
 
 
-class GitleaksAdvisoryTest(RepoCase):
-    """PR 上 gitleaks 只提示：发现、没扫完、扫描器崩溃都只出 warning、退出 0，summary 第一行写明；推送 / 定时照常红。"""
+class GitleaksVerdictTest(RepoCase):
+    """PR 和推送 / 定时判法一致：有发现、没扫完都出 error、退出 1；扫描器崩溃照常抛出。"""
 
     def run_cmd(self, mode, result=None, exc=None):
         env = {"MODE": mode, "BASE": "b" * 40, "HEAD_SHA": "h" * 40, "DETAIL": "true", "RUNNER_TEMP": str(self.tmp),
@@ -160,30 +160,36 @@ class GitleaksAdvisoryTest(RepoCase):
 
     LEAK = {"RuleID": "github-pat", "File": "conf.py", "StartLine": 1}
 
-    def test_pr_leak_only_warns(self):
+    def test_pr_leak_is_red_and_listed(self):
         rc, out, summary = self.run_cmd("pr", (None, [self.LEAK]))
-        self.assertEqual(rc, 0, out)
-        self.assertIn("::warning file=conf.py,line=1,title=gitleaks::", out)
-        self.assertNotIn("::error", out)
-        self.assertEqual(summary.splitlines()[0], sc.GITLEAKS_PR_NOTE)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error file=conf.py,line=1,title=gitleaks::", out)
+        self.assertNotIn("::warning", out)
+        self.assertEqual(summary.splitlines()[0], "## gitleaks")
+        self.assertIn("| `conf.py` | 1 | `github-pat` |", summary)
+        self.assertNotIn("只提示", summary)
 
-    def test_pr_unfinished_only_warns(self):
+    def test_pr_without_leaks_is_green(self):
+        rc, out, summary = self.run_cmd("pr", (None, []))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("title=gitleaks", out)
+        self.assertIn("发现 **0** 处疑似密钥", summary)
+
+    def test_pr_unfinished_is_red(self):
         rc, out, summary = self.run_cmd("pr", ("退出码 1", []))
-        self.assertEqual(rc, 0, out)
-        self.assertIn("::warning title=gitleaks::gitleaks 没扫完", out)
-        self.assertEqual(summary.splitlines()[0], sc.GITLEAKS_PR_NOTE)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error title=gitleaks::gitleaks 没扫完", out)
+        self.assertEqual(summary.splitlines()[0], "## gitleaks")
 
-    def test_pr_scanner_crash_only_warns(self):
-        rc, out, summary = self.run_cmd("pr", exc=FileNotFoundError("gitleaks"))
-        self.assertEqual(rc, 0, out)
-        self.assertIn("扫描出错：FileNotFoundError", out)
-        self.assertNotIn("::error", out)
+    def test_pr_scanner_crash_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            self.run_cmd("pr", exc=FileNotFoundError("gitleaks"))
 
     def test_push_leak_and_unfinished_still_red(self):
         rc, out, summary = self.run_cmd("push", (None, [self.LEAK]))
         self.assertEqual(rc, 1, out)
         self.assertIn("::error file=conf.py,line=1,title=gitleaks::", out)
-        self.assertNotIn(sc.GITLEAKS_PR_NOTE, summary)
+        self.assertNotIn("只提示", summary)
         rc, out, _ = self.run_cmd("full", ("退出码 1", []))
         self.assertEqual(rc, 1, out)
         self.assertIn("::error title=gitleaks::gitleaks 没扫完", out)
@@ -205,21 +211,21 @@ class GitleaksRealTest(RepoCase):
             rc = sc.cmd_gitleaks()
         return rc, out.getvalue()
 
-    # PR 模式只提示：有发现 = 出 warning annotation、退出 0；没发现 = 没有 gitleaks 的 annotation；没扫完 = warning、退出 0
+    # PR 模式和推送一样判：有发现 = 出 error annotation、退出 1；没发现 = 没有 gitleaks 的 annotation、退出 0；没扫完 = error、退出 1
     def assert_leak(self, rc, out):
-        self.assertEqual(rc, 0, out)
-        self.assertIn("::warning file=", out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error file=", out)
         self.assertIn("title=gitleaks::疑似密钥", out)
-        self.assertNotIn("::error", out)
+        self.assertNotIn("::warning", out)
 
     def assert_clean(self, rc, out):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("title=gitleaks", out)
 
     def assert_unfinished(self, rc, out):
-        self.assertEqual(rc, 0, out)
-        self.assertIn("::warning title=gitleaks::gitleaks 没扫完", out)
-        self.assertNotIn("::error", out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("::error title=gitleaks::gitleaks 没扫完", out)
+        self.assertNotIn("::warning", out)
 
     def test_secret_in_range_is_flagged(self):
         base = self.repo.commit("base")
@@ -472,15 +478,15 @@ class GitleaksRealTest(RepoCase):
         self.assert_leak(rc, out)
         self.assertIn("file=key.pem,line=1", out)
 
-    def test_invalid_range_warns_not_silently_green(self):
+    def test_invalid_range_is_unfinished_not_silently_green(self):
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
         rc, out = self.run_cmd("pr", "0123456789abcdef0123456789abcdef01234567", head)
         self.assert_unfinished(rc, out)
         self.assertIn("PR 区间不可用", out)
 
-    def test_missing_blobs_in_partial_clone_warns(self):
-        """blob:none 检出、本地缺文件内容：不去远端补取，直接判没扫完（PR 上只提示）。"""
+    def test_missing_blobs_in_partial_clone_is_unfinished(self):
+        """blob:none 检出、本地缺文件内容：不去远端补取，直接判没扫完。"""
         base = self.repo.commit("base")
         self.repo.write("conf.py", self.SECRET)
         head = self.repo.commit("leak")
@@ -766,7 +772,7 @@ def workflow_steps(job_text: str) -> list[dict]:
 
 
 class SummaryJobTest(unittest.TestCase):
-    """security.yml 里汇总步骤的内联脚本：PR 上 gitleaks 只提示、不计入红绿；推送 / 定时照常计入。"""
+    """security.yml 里汇总步骤的内联脚本：gitleaks 在 PR、推送、定时上都计入红绿。"""
 
     @staticmethod
     def script() -> str:
@@ -812,11 +818,19 @@ class SummaryJobTest(unittest.TestCase):
     def run_summary(self, mode, gitleaks_result):
         return self.run_steps(mode, {"gitleaks": gitleaks_result, "zizmor": "skipped", "deps": "skipped"})
 
-    def test_pr_gitleaks_failure_is_not_counted(self):
+    def test_pr_gitleaks_failure_is_red(self):
         rc, out, summary = self.run_summary("pr", "failure")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| gitleaks | failure |", summary)
+        self.assertIn("**不过：gitleaks**", summary)
+        self.assertIn("::error title=security::不过的检查：gitleaks", out)
+        self.assertNotIn("不计入", summary)
+
+    def test_pr_gitleaks_pass_is_green(self):
+        rc, out, summary = self.run_summary("pr", "success")
         self.assertEqual(rc, 0, out)
-        self.assertIn("| gitleaks | failure（PR 上只提示，不计入） |", summary)
-        self.assertNotIn("::error", out)
+        self.assertIn("| gitleaks | success |", summary)
+        self.assertIn("全部通过（跳过的不算红）。", summary)
 
     def test_push_gitleaks_failure_is_red(self):
         rc, out, summary = self.run_summary("push", "failure")
@@ -877,7 +891,7 @@ class SummaryJobTest(unittest.TestCase):
 
     def test_pr_cancelled_during_gitleaks_is_unfinished_not_all_passed(self):
         # PR 上 gitleaks 跑到一半运行被取消：必跑的 osv-scanner 还没开始，是 skipped。不能因为
-        # 「PR 上 gitleaks 不计入」加「跳过不算红」就报全部通过。job.status 拿不拿得到 cancelled 都一样。
+        # 「跳过不算红」就报全部通过。job.status 拿不拿得到 cancelled 都一样。
         for job_status in ("cancelled", "success"):
             rc, out, summary = self.run_steps("pr", {"gitleaks": "cancelled", "osv": "skipped", "zizmor": "skipped",
                                                      "deps": "skipped", "upload": "skipped"},
@@ -952,19 +966,20 @@ class SummaryJobTest(unittest.TestCase):
             rc, out, summary = self.run_steps("push", {step: None})
             self.assertEqual(rc, 1, (step, out))
 
-    def test_pr_gitleaks_without_verdict_is_not_counted(self):
-        # PR 上 gitleaks 只提示：它自己超时、扫描器没装上都不计入（规则没变），别的检查照常算
+    def test_pr_gitleaks_without_verdict_is_unfinished(self):
+        # PR 上 gitleaks 自己超时、扫描器没装上：和推送一样记「未完成」、判红，不当通过也不当「不过」
         rc, out, summary = self.run_steps("pr", {"gitleaks": "failure"}, no_verdict=["gitleaks"])
-        self.assertEqual(rc, 0, out)
-        self.assertIn("| gitleaks | failure（PR 上只提示，不计入） |", summary)
-        self.assertIn("全部通过（跳过的不算红）。", summary)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| gitleaks | failure（未完成） |", summary)
+        self.assertIn("**未完成：gitleaks**", summary)
+        self.assertNotIn("不过：", summary)
+        self.assertNotIn("全部通过", summary)
 
     def test_pr_gitleaks_cancelled_is_unfinished(self):
-        # 被取消不是 gitleaks 自己的结果，是整次运行没跑完
         rc, out, summary = self.run_steps("pr", {"gitleaks": "cancelled"})
         self.assertEqual(rc, 1, out)
-        self.assertIn("| gitleaks | cancelled（PR 上只提示，不计入） |", summary)
-        self.assertIn("**未完成：", summary)
+        self.assertIn("| gitleaks | cancelled（未完成） |", summary)
+        self.assertIn("**未完成：gitleaks**", summary)
         self.assertNotIn("全部通过", summary)
 
     def test_upload_failure_is_red(self):
@@ -1153,10 +1168,15 @@ class VerdictTest(RepoCase):
         # 扫描器被 kill
         killed = self.stub("gitleaks", "kill -9 $$")
         self.assertEqual(self.run_main("gitleaks", env={**env, **killed}), (1, {}))
-        # PR 上只提示、退出 0，同样没有结论
+        # PR 上判法一样：没发现是通过，有发现是不过，扫描器出错红、没有结论（假扫描器是同一个文件，每次重写）
         self.repo.write("b.txt", "y\n")
         head = self.repo.commit()
-        self.assertEqual(self.run_main("gitleaks", env={**env, **broken, "MODE": "pr", "BASE": base, "HEAD_SHA": head}), (0, {}))
+        pr = {**env, "MODE": "pr", "BASE": base, "HEAD_SHA": head}
+        for body, want in ((self.REPORT + 'echo "[]" > "$report"; exit 0', (0, {"verdict": "pass"})),
+                           (self.REPORT + """echo '[{"RuleID":"private-key","File":"b.txt","StartLine":1}]' > "$report"; exit 2""",
+                            (1, {"verdict": "fail"})),
+                           ("exit 7", (1, {}))):
+            self.assertEqual(self.run_main("gitleaks", env={**pr, **self.stub("gitleaks", body)}), want, body)
 
     def test_osv_and_zizmor_scanner_errors_give_no_verdict(self):
         self.repo.write("package-lock.json", npm_lockfile({}))
@@ -1235,11 +1255,11 @@ class CheckStepTailTest(RepoCase):
                     "REAL_TOOL": str(SCRIPT), "FAKE_STARTED": str(self.started), "GITHUB_OUTPUT": str(self.out),
                     "GITHUB_STEP_SUMMARY": str(self.tmp / "step.md"), "RUNNER_TEMP": str(self.tmp), "MODE": "push"}
 
-    def start(self, step, how, middle="", **env):
+    def start(self, step, how, middle="", cwd=None, **env):
         self.out.unlink(missing_ok=True)
         self.started.unlink(missing_ok=True)
         return subprocess.Popen(["bash", "-c", step_tail(step, middle)], env={**self.env, "FAKE_CHECK": how, **env},
-                                cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                cwd=cwd or self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def wait_started(self, proc) -> int:
         deadline = time.time() + 20
@@ -1249,9 +1269,9 @@ class CheckStepTailTest(RepoCase):
             time.sleep(0.01)
         return int(self.started.read_text())
 
-    def summary_for(self, step, returncode):
+    def summary_for(self, step, returncode, mode="push"):
         """这一步实际的结果（退出 0 是成功，别的都是失败）和实际的 outputs 喂给汇总，别的步骤都正常。"""
-        rc, _, summary = SummaryJobTest().run_steps("push", {step: "success" if returncode == 0 else "failure"},
+        rc, _, summary = SummaryJobTest().run_steps(mode, {step: "success" if returncode == 0 else "failure"},
                                                     outputs={step: parse_outputs(self.out)})
         return rc, summary
 
@@ -1333,6 +1353,31 @@ class CheckStepTailTest(RepoCase):
             rc, summary = self.summary_for("gitleaks", proc.returncode)
             self.assertEqual(rc, code, summary)
             self.assertIn(line, summary)
+
+    def test_real_gitleaks_step_in_pr_mode_counts(self):
+        # PR 上和推送一样计入汇总：真实的 cmd_gitleaks 扫 PR 净改动、调假的 gitleaks。
+        # 没发现绿；改动文件里有发现是「不过」；扫描器被 kill 是「未完成」
+        base = self.repo.commit("base")
+        self.repo.write("k.pem", "not a real key\n")
+        head = self.repo.commit("change")
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        report = 'prev=; for a in "$@"; do [ "$prev" = --report-path ] && report=$a; prev=$a; done\n'
+        env = {"SECURITY_TOOL": str(SCRIPT), "MODE": "pr", "BASE": base, "HEAD_SHA": head, "DETAIL": "false",
+               "PATH": f"{bin_dir}{os.pathsep}{self.env['PATH']}"}
+        for body, code, line in ((report + 'echo "[]" > "$report"; exit 0', 0, "全部通过（跳过的不算红）。"),
+                                 (report + """echo '[{"RuleID":"private-key","File":"k.pem","StartLine":1}]' > "$report"; exit 2""",
+                                  1, "**不过：gitleaks**"),
+                                 ("kill -9 $$", 1, "**未完成：gitleaks**")):
+            (bin_dir / "gitleaks").write_text("#!/bin/sh\n" + body + "\n")
+            (bin_dir / "gitleaks").chmod(0o755)
+            proc = self.start("gitleaks", "unused", cwd=self.repo.path, **env)
+            _, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, code, err)
+            rc, summary = self.summary_for("gitleaks", proc.returncode, mode="pr")
+            self.assertEqual(rc, code, summary)
+            self.assertIn(line, summary)
+            self.assertNotIn("不计入", summary)
 
 
 class RegistryConfigTest(unittest.TestCase):

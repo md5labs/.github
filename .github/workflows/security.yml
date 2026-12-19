@@ -14,7 +14,7 @@
 #   gitleaks  PR 上扫「净改动」：git diff --text merge-base..head 的新增行（喂给 gitleaks stdin），再加上新增 / 改动的文件
 #             在 head 的完整内容（拷到临时目录扫，二进制文件逐个走 stdin），都不认行内 gitleaks:allow、不受 .gitattributes 影响；
 #             base / head 本地取不到算没扫完，git 只读本地对象、不去远端补取。合并主干时带进来的改动在净改动里，照扫。
-#             PR 上的发现和没扫完目前都只提示（见下），PR 上 .gitleaks.toml / .gitleaksignore 换回 base 的版本。
+#             PR 上 .gitleaks.toml / .gitleaksignore 换回 base 的版本。
 #             不扫中间提交：PR 里加了又删的密钥不在净改动里，由每周的 trufflehog 全历史扫描兜底（只认有效密钥）。
 #             推送和定时用 gitleaks dir 扫当前整棵树：gitleaks dir 不扫二进制文件，也跳过它默认放行的路径（锁文件、go.sum、
 #             图片、pdf、node_modules/ 等），这两类哪种模式都不覆盖。推送（base..head）改了仓根 .gitleaks.toml / .gitleaksignore 的，
@@ -22,8 +22,8 @@
 #             定时 / 手动全量照用主干现有配置。误报把报告里的指纹加进仓根 .gitleaksignore：PR 上指纹是
 #             「文件:规则:起始行:内容哈希」，只放行改动文件里原有的发现，整段里碰到 PR 新增行的一律不放行；推送 / 定时是「文件:规则:行」。
 #             退出码不对、日志里有 ERR、没出报告都算没扫完。
-#             PR 上目前只提示：有发现、没扫完、扫描器崩溃都只出 warning annotation 和 summary，job 不红、汇总不计入；
-#             推送 / 定时扫整棵树，有发现或没扫完照常红（合并后推送主干时兜住，二进制和默认放行路径除外）。
+#             PR、推送、定时判法一致：有发现出 error annotation、在 summary 列出位置，这一步红、计入汇总；
+#             没扫完、扫描器没装上或崩溃，汇总记「未完成」、判红。
 #   osv       PR 上分别扫 base 和 head 的锁文件，head 新出现的发现里：恶意包（MAL-）、CRITICAL 没有修复版本、
 #             HIGH / CRITICAL 有修复版本的红，其余进 summary；推送和定时只出 summary。
 #   zizmor    改了 .github/ 下文件时跑，只对改到的文件里 high 级别的发现红；定时跑全量，任何 high 都红。
@@ -35,7 +35,7 @@
 #             按（包名, 来源）比，已有包名换了来源也查；PR 上还要求每个新包名写进 PR 描述（Dependabot 的 PR 免这条）。
 #             pnpm 锁文件按 YAML 解析（PyYAML 钉版本下载），解析失败、重复键、认不出的结构都红。
 #             推送上没有 PR 描述，只查 registry（直接推默认分支绕过 PR 的也拦得到）。Go 模块不查 registry。
-#   汇总      上面任一红它就红，PR 上 gitleaks 的结果不计入。只有按条件本来就不该跑的检查（zizmor、新依赖闸）跳过才不算红；
+#   汇总      上面任一红它就红。只有按条件本来就不该跑的检查（zizmor、新依赖闸）跳过才不算红；
 #             该跑的检查没有结论——运行被取消、步骤超时或被中断、检查进程被 kill、脚本崩了、扫描器出错没扫完、锁文件解析不了、
 #             扫描器没装上、没跑到、拿不到这一步的结果——写「未完成」并判红，不会写「全部通过」，也不会写成「不过」。
 #             有没有结论只认检查脚本自己交的 verdict（通过 / 不过）。改动范围那几步、报告上传不下结论，
@@ -174,7 +174,6 @@ jobs:
       # 结束后直接退出，不再往下跑检查。被 kill、脚本崩了、扫描器出错没扫完、扫描器没装上，同样没有结论，汇总都记「未完成」。
       # 几项检查共用 security-src 这一棵工作树：各项只往 runner 的 temp 目录写报告，对工作树的改动只有「换扫描器配置」。
 
-      # PR 上只提示：装不上、扫描器崩溃都不计入汇总（扫描步骤会把没扫完写成 warning）
       - name: gitleaks（扫密钥）
         id: gitleaks
         continue-on-error: true
@@ -198,8 +197,7 @@ jobs:
             tar -xzf "$bin/gitleaks.tar.gz" -C "$bin" gitleaks || return 1
             rm -f "$bin/gitleaks.tar.gz"
           }
-          # 推送 / 定时装不上就到此为止（这一步失败）；PR 上接着跑扫描，由它报「没扫完」
-          install_gitleaks || [ "$MODE" = pr ]
+          install_gitleaks
           exec python3 -I "$SECURITY_TOOL" gitleaks
 
       - name: osv-scanner（扫锁文件里的已知漏洞）
@@ -294,7 +292,6 @@ jobs:
         if: always()
         env:
           STEPS: ${{ toJSON(steps) }}
-          MODE: ${{ steps.range.outputs.mode }}
           # 这次按条件该不该跑 zizmor、新依赖闸：和那两步的 if 是同一个式子（测试核对），用来分清「不该跑」和「该跑没跑到」
           ZIZMOR_WANTED: ${{ steps.range.outputs.mode == 'full' || steps.range.outputs.github_changed == 'true' }}
           DEPS_WANTED: ${{ (steps.range.outputs.mode == 'pr' || steps.range.outputs.mode == 'push') && steps.range.outputs.lock_changed == 'true' }}
@@ -317,8 +314,6 @@ jobs:
           # gitleaks、osv-scanner 每次都该跑；zizmor、新依赖闸按条件
           wanted = {"gitleaks": True, "osv": True, "zizmor": os.environ.get("ZIZMOR_WANTED") == "true",
                     "deps": os.environ.get("DEPS_WANTED") == "true"}
-          # PR 上的 gitleaks 只提示，不计入红绿（推送 / 定时照常计入）
-          advisory = {"gitleaks"} if os.environ.get("MODE") == "pr" else set()
 
           def judge(check, result):
               """ok：过了，或按条件本来就不该跑；failed：检查脚本交了「不过」的结论；unfinished：被取消、超时、中途出错或没跑到，没有结论。"""
@@ -340,9 +335,6 @@ jobs:
           lines = ["## security 汇总", "", "| 检查 | 结果 |", "|---|---|"]
           failed, unfinished = [], []
           for check, result in results.items():
-              if check in advisory:
-                  lines.append(f"| {names[check]} | {result}（PR 上只提示，不计入） |")
-                  continue
               verdict = judge(check, result)
               lines.append(f"| {names[check]} | {result}{'（未完成）' if verdict == 'unfinished' else ''} |")
               if verdict != "ok":
